@@ -3,11 +3,12 @@ name: tree
 description: 个人上下文操作系统（Tree Personal Context OS）。用于：(1) 按需查询用户的真实个人上下文（身份、思考、在推事项、做事方式与生活细节等）；(2) 获取并接力用户在本机其他 AI 客户端（Claude Code / Cursor / Codex / Trae / 豆包等）的聊天记录与历史记忆；(3) 当对话出现值得沉淀的个人事实、判断、偏好、生活记录、对 AI 的纠偏或目录调整时，通过 `tree` CLI 安全维护本地知识库。
 ---
 
-# Tree CLI 操作指南
+# Tree Skill 操作指南
 
-通过 `tree` CLI 操作用户本地知识库与跨端对话源（若未在 `PATH` 中，回退 `~/.local/bin/tree` 或本 Skill 目录 `scripts/tree`）。
+Tree 内置零依赖 Python 脚本，**无需安装全局 CLI 或配置 PATH**。以下示例中的 `tree` 均指直接运行本 Skill 目录下的 `python3 <skill_dir>/scripts/tree`（默认知识库位于桌面 `~/Desktop/Tree`，无桌面环境回退 `~/Tree`，亦可通过 `TREE_HOME` 自定义）。
 
-> **职责边界**：本文件只管 CLI 命令怎么调；记什么、放哪一枝、写权分级与 Markdown 规范以知识库根目录 `README.md` 为唯一准绳（只读查询无需读它，**任何写、改、删前必须先执行 `tree rules`**）。
+> **首次使用 / 挂载**：`tree init`（初始化桌面 `Tree` 文件夹）→ `tree install-skill`（挂载至本机已存在的 AI 客户端并同步全局底线；卸载受控块用 `tree sync-global --remove`）。
+> **职责边界**：本文件只管命令怎么调；记什么、放哪一枝、写权分级与 Markdown 规范以知识库根目录 `README.md` 为唯一准绳（只读查询无需读它，**任何写、改、删前必须先执行 `tree rules`**）。
 
 ---
 

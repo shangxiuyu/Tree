@@ -22,7 +22,7 @@
 
 日常在 Claude Code、Cursor、Codex、Antigravity、Trae 或豆包之间切换时，每个工具都只能看到你的局部切片——写代码的只见代码，聊方案的不知过往拍板，换个客户端又要从头自我介绍。
 
-**Tree** 是一个极简、零依赖的 **Agent Skill + CLI**。它用一套完全留在你本机的 Git-backed Markdown 知识库，把散落在各处的「你是谁、怎么想、在做什么、怎么做事与生活」拼合起来，让所有接入的 AI 共享同一份随时间复利的个人上下文。
+**Tree** 是一个极简、零依赖的 **纯 Agent Skill**（逻辑全部内置在 `skills/tree/scripts/`，无需安装全局 CLI 或配置 PATH）。它用一套完全留在你本机的 Git-backed Markdown 知识库，把散落在各处的「你是谁、怎么想、在做什么、怎么做事与生活」拼合起来，让所有接入的 AI 共享同一份随时间复利的个人上下文。
 
 ---
 
@@ -32,10 +32,10 @@
 
 ### 方式一：终端一行命令安装
 
-打开终端粘贴回车，一步完成克隆、初始化与客户端挂载（装完向任意 AI 发送 `帮我扫描本机记忆并初始化 Tree` 即可破土）：
+打开终端粘贴回车，一步完成克隆、初始化与纯 Skill 客户端挂载（无需配置 `PATH`，装完向任意 AI 发送 `帮我扫描本机记忆并初始化 Tree` 即可破土）：
 
 ```bash
-git clone https://github.com/shangxiuyu/Tree.git ~/Tree && ~/Tree/bin/tree init && ~/Tree/bin/tree install-skill
+git clone https://github.com/shangxiuyu/Tree.git ~/Tree && python3 ~/Tree/skills/tree/scripts/tree init && python3 ~/Tree/skills/tree/scripts/tree install-skill
 ```
 
 ### 方式二：复制提示词，交给 AI 全自动搞定
@@ -44,18 +44,19 @@ git clone https://github.com/shangxiuyu/Tree.git ~/Tree && ~/Tree/bin/tree init 
 
 ```text
 请帮我安装并配置 Tree 个人上下文系统（https://github.com/shangxiuyu/Tree.git）：
-1. 将仓库克隆到 ~/Tree，依次执行 ~/Tree/bin/tree init 和 ~/Tree/bin/tree install-skill 完成挂载；
-2. 执行 ~/Tree/bin/tree seed scan 只读扫描我本机已有的 AI 记忆与对话源，把扫描结果和初始化方案发我确认后再提炼入树。
+1. 将仓库克隆到 ~/Tree，依次执行 python3 ~/Tree/skills/tree/scripts/tree init 和 python3 ~/Tree/skills/tree/scripts/tree install-skill 完成纯 Skill 挂载；
+2. 执行 python3 ~/Tree/skills/tree/scripts/tree seed scan 只读扫描我本机已有的 AI 记忆与对话源，把扫描结果和初始化方案发我确认后再提炼入树。
 ```
 
-日常可直接用 **Obsidian / VS Code** 打开 `~/Tree/vault` 浏览或手改 Markdown，所有变更由 Git 完整留痕（终端随时可跑 `tree lint` 体检、`tree log` 查历史）。
+日常可直接打开桌面上的 **`~/Desktop/Tree`**（用 Finder / Obsidian / VS Code 浏览或手改 Markdown），所有变更由 Git 完整留痕（终端随时可跑 `python3 ~/Tree/skills/tree/scripts/tree lint` 体检、`log` 查历史）。
 
 <details>
-<summary><b>自定义知识库位置与 PATH 说明</b></summary>
+<summary><b>自定义知识库位置与可选全局 CLI 说明</b></summary>
 
-- **自定义存储路径**：若希望将个人知识库放在指定位置（如现有 Obsidian 库或同步盘），把安装命令中的后两步加上 `TREE_HOME=/your/path` 即可（例如 `TREE_HOME=~/Obsidian/Tree ~/Tree/bin/tree init`）。
-- **路径解析优先级**：`TREE_HOME` 环境变量 → 当前工作目录向上查找 `.tree/config.json` → `~/.config/tree/home`（`init` / `install-skill` 时自动记录，此后裸跑 `tree` 自动命中）→ 仓库默认 `vault/`。
-- **与系统 `tree` 命令共存**：若本机通过 Homebrew 安装过目录树工具 `/opt/homebrew/bin/tree`，请确保 `~/.local/bin` 在 `PATH` 中排在前面。
+- **默认位置**：新用户的个人知识库默认创建在桌面 **`~/Desktop/Tree`**（无桌面 Linux 环境回退 `~/Tree`），与 Skill 目录彻底分离。
+- **自定义存储路径**：若希望放在其他位置（如现有 Obsidian 库或同步盘），在 `init` 时加上 `TREE_HOME=/your/path` 即可（例如 `TREE_HOME=~/Obsidian/Tree python3 ~/Tree/skills/tree/scripts/tree init`）。
+- **路径解析优先级**：`TREE_HOME` 环境变量 → 当前工作目录向上查找 `.tree/config.json` → `~/.config/tree/home`（`init` / `install-skill` 时自动记录）→ 默认 `~/Desktop/Tree`。
+- **可选全局 `tree` 命令**：纯 Skill 模式已覆盖全部 AI 读写，无需全局 CLI；如果你习惯在终端直接手敲 `tree log` / `tree lint`，可在挂载时加 `--with-cli`（创建 `~/.local/bin/tree` 软链，若本机装过 Homebrew `tree` 需确保 `~/.local/bin` 在 `PATH` 前面）。
 
 </details>
 
@@ -88,7 +89,6 @@ Tree 不把全量历史记录硬塞进每次对话，而是通过**三层渐进�
 | **严分「人的上下文」与「代码文档」** | Tree 只沉淀模型不知道的个人真实信息（身份、判断、取舍拍板、否决过的老路、做事规矩与生活偏好）；函数名、端口号等工程细节留在代码仓本地 `CLAUDE.md` / `docs/`。 |
 | **人机共读的唯一宪法** | 不维护“给人看”与“给 AI 看”两套说明。`vault/README.md` 是唯一内容契约（支持自由增删改一级主干与家规），AI 执行任何写、改、删前必须先跑 `tree rules` 完成写前门禁打卡。 |
 | **防幻觉截断与双链自愈** | 整页覆写缩水超过 50% 自动拦截防误删；重命名或移动页面自动同步全库 `[[双链]]`；每次写入自动生成独立 Git Commit 并记入 `.tree/audit.jsonl`，随时一键 `tree revert`。 |
-| **自带消费闭环防死库** | 初始化自动在知识库内预置个人工作流模板 `tree-daily`（工作 · 学习 · 生活三维日报），衍生快变量隔离在 `outputs/`，让沉淀下来的上下文每天真正被消费和校准。 |
 
 ---
 
@@ -138,7 +138,7 @@ Tree/
 ├── skills/tree/                 # 自包含的核心 Agent Skill
 │   ├── SKILL.md                 # 给 AI 的触发入口与 CLI 操作指南
 │   ├── scripts/                 # tree / tree_focus.py / tree_seed.py（纯 Python 标准库）
-│   └── assets/                  # TREE_README.md 宪法模板与预置 tree-daily 工作流
+│   └── assets/                  # TREE_README.md 宪法模板与 DAILY_TEMPLATE.md 人生日历模板
 ├── tests/                       # 标准库回归测试集（python3 -m unittest discover -s tests）
 └── vault/                       # 你的本地个人知识库实例（独立 Git 仓库，可放任意路径）
     ├── README.md                # 人机共读的唯一维护宪法（树主人可自由演化）

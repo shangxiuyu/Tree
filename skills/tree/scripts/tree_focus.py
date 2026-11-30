@@ -979,8 +979,13 @@ def render_global_instruction_block(
     Build the self-contained `<!-- TREE-CONTEXT:START --> ... <!-- TREE-CONTEXT:END -->` block.
     `always_pages` is a list of `(rel_path, body, updated_iso)` for active `always: true` pages.
     """
-    default_vault = Path(__file__).resolve().parent.parent.parent.parent / "vault"
-    is_custom_vault = tree_root.resolve() != default_vault.resolve()
+    home_dir = Path.home().expanduser().resolve()
+    desktop_dir = home_dir / "Desktop"
+    default_root = (desktop_dir / "Tree") if desktop_dir.is_dir() else (home_dir / "Tree")
+    is_custom_vault = tree_root.resolve() != default_root.resolve()
+    script_path = Path(__file__).resolve().parent / "tree"
+    script_arg = f'"{script_path}"' if " " in str(script_path) else str(script_path)
+    tree_cmd = f"python3 {script_arg}"
     env_parts: list[str] = []
     if is_custom_vault:
         env_parts.append(f'TREE_HOME="{tree_root}"')
@@ -990,10 +995,10 @@ def render_global_instruction_block(
     lines: list[str] = [
         BLOCK_START_MARKER,
         "## 🌱 Tree 个人上下文系统（本地目录：`{tree_root}`）".format(tree_root=tree_root),
-        "> **跨 AI 共享的个人上下文底座**（只记关于用户的真实信息与判断，请勿手改本受控块）：",
+        "> **跨 AI 共享的个人上下文与知识底座**（请勿手改本受控块）：",
         "> - **第 0 秒底线**：以下 `always: true` 核心画像默认生效，无需重复加载。",
-        f"> - **第 1 秒对焦**：涉及具体项目、方案写作、部署或历史决策时，首轮运行 `{env_prefix}tree context --no-always -q \"<关键词>\"`（或 `{env_prefix}~/.local/bin/tree ...`）按需点亮上下文。",
-        f"> - **写回 Tree（不散落在宿主私有记忆）**：对话中出现新的个人事实、判断、生活细节、项目进展或对 AI 的纠偏时，先运行 `{env_prefix}~/.local/bin/tree rules` 对齐规则，再用 `{env_prefix}~/.local/bin/tree write` 维护（无 Shell 或沙盒异常时，可降级先读 `{tree_root}/README.md` 再直接编辑 `{tree_root}` 下对应 `.md`）。",
+        f"> - **第 1 秒对焦**：涉及具体项目、方案写作、部署或历史决策时，首轮运行 `{env_prefix}{tree_cmd} context --no-always -q \"<关键词>\"` 按需点亮上下文。",
+        f"> - **写回 Tree（不散落在宿主私有记忆）**：对话中出现值得长期沉淀的个人上下文、知识资料或对 AI 的纠偏时，先运行 `{env_prefix}{tree_cmd} rules` 对齐规则，再用 `{env_prefix}{tree_cmd} write` 维护（无 Shell 或沙盒异常时，可降级先读 `{tree_root}/README.md` 再直接编辑 `{tree_root}` 下对应 `.md`）。",
         "",
     ]
 

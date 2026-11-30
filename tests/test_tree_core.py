@@ -328,26 +328,24 @@ class TestTreeCore(unittest.TestCase):
             env={**os.environ, **env_extra},
         )
         self.assertEqual(init_res.returncode, 0, msg=init_res.stderr)
-        # `tree-daily` stays inside vault `04-我如何工作/tree-daily/` and is NOT registered to local host skills
+        # `init` places a single Markdown template `人生日历.md` in `04-我如何工作/` (no nested skill folder)
         self.assertFalse((fake_home / ".claude" / "skills" / "tree-daily").exists())
-        self.assertTrue((custom_vault / "04-我如何工作" / "tree-daily" / "SKILL.md").is_file())
+        self.assertFalse((custom_vault / "04-我如何工作" / "tree-daily").exists())
+        self.assertTrue((custom_vault / "04-我如何工作" / "人生日历.md").is_file())
 
-    def test_outputs_daily_isolated_from_git_and_pure_markdown_template(self) -> None:
+    def test_outputs_daily_tracked_by_tree_and_pure_markdown_template(self) -> None:
         self._config_git_identity()
-        daily_dir = self.vault / "outputs" / "daily"
-        daily_dir.mkdir(parents=True, exist_ok=True)
-        (daily_dir / "2026-11-25-测试日报主题.md").write_text(
-            "---\ndate: 2026-11-25\ntheme: \"测试日报主题\"\n---\n\n# 2026-11-25 · 测试日报主题\n\n## 昨日复盘\n- **工作**：完成测试\n",
-            encoding="utf-8",
-        )
-        # Direct file writes under `outputs/daily/` never dirty vault Git status
+        self._run_cli("rules")
+        w = self._run_cli("write", "outputs/daily/2026-11-30.md", "# 2026-11-30 · 测试日报主题\n\n## 今日主题\n完成测试。\n")
+        self.assertEqual(w.returncode, 0, msg=w.stderr)
+        # `outputs/daily/` is tracked in Git cleanly without ignore warning
+        self.assertNotIn("Git 提交失败", w.stderr)
         git_st = subprocess.run(["git", "status", "--porcelain"], cwd=str(self.vault), capture_output=True, text=True)
         self.assertEqual(git_st.stdout.strip(), "")
-        # `tree daily` CLI subcommand is removed; pure Markdown template has zero `tree daily` dependency
+        # `tree daily` CLI subcommand is removed and no nested default-skills exist
         removed_cmd = self._run_cli("daily")
         self.assertNotEqual(removed_cmd.returncode, 0)
-        tpl_skill = (REPO_ROOT / "skills" / "tree" / "assets" / "default-skills" / "tree-daily" / "SKILL.md").read_text(encoding="utf-8")
-        self.assertNotIn("tree daily", tpl_skill)
+        self.assertFalse((REPO_ROOT / "skills" / "tree" / "assets" / "default-skills").exists())
 
     def test_wiki_subfolder_collapse_and_lint_graph_checks(self) -> None:
         wiki_dir = self.vault / "02-我的思考" / "经济学"
@@ -792,10 +790,11 @@ class TestTreeCore(unittest.TestCase):
         _, cnt2, _ = tree_seed.extract_eden_chats(str(db_p), days=30, max_sessions=10, skip_ids=set(pids1))
         self.assertEqual(cnt2, 0)
 
-        # P0-4: Renaming `04-我如何工作` preserves role semantics and moves vault skill directory cleanly
+        # P0-4: Renaming `04-我如何工作` preserves role semantics and moves pages cleanly
+        (self.vault / "04-我如何工作" / "人生日历.md").write_text("---\nupdated: 2026-11-30\n---\n\n# 人生日历\n\n规范。\n", encoding="utf-8")
         ren4 = self._run_cli("branch", "rename", "04-我如何工作", "04-工作方法")
         self.assertEqual(ren4.returncode, 0, msg=ren4.stderr)
-        self.assertTrue((self.vault / "04-工作方法" / "tree-daily" / "SKILL.md").is_file())
+        self.assertTrue((self.vault / "04-工作方法" / "人生日历.md").is_file())
 
         # P0-5: Non-.md files protected on remove; ghost branch fails; empty branch rename commits cleanly
         att_dir = self.vault / "07-附件分支"
@@ -830,11 +829,15 @@ class TestTreeCore(unittest.TestCase):
         self._run_cli("rules")
 
         # 1. Block writing into reserved system dirs & stray root files; block deleting metadata
-        for bad_target in (".git/evil.md", ".tree/config.json", "outputs/leak.md", "stray_root.md"):
+        for bad_target in (".git/evil.md", ".tree/config.json", "stray_root.md"):
             r = self._run_cli("write", bad_target, "# Bad\n\n内容。\n")
             self.assertNotEqual(r.returncode, 0, msg=f"Should block write to {bad_target}")
         self.assertFalse((self.vault / ".git" / "evil.md").exists())
         self.assertFalse((self.vault / "stray_root.md").exists())
+        # `outputs/` is not blacklisted and can be written/listed/read normally
+        r_out = self._run_cli("write", "outputs/daily/2026-11-30.md", "# 2026-11-30\n\n今天实测。\n")
+        self.assertEqual(r_out.returncode, 0, msg=r_out.stderr)
+        self.assertTrue((self.vault / "outputs" / "daily" / "2026-11-30.md").is_file())
 
         del_cfg = self._run_cli("delete", ".tree/config.json")
         self.assertNotEqual(del_cfg.returncode, 0)
@@ -1117,6 +1120,64 @@ class TestTreeCore(unittest.TestCase):
         # 5. Empty chat read prefix rejected cleanly
         empty_ref = self._run_cli("chat", "read", "claude:")
         self.assertNotEqual(empty_ref.returncode, 0)
+
+    def test_pure_skill_mode_without_global_cli_symlink(self) -> None:
+        fake_home = self.tmp_path / "pure_skill_home"
+        (fake_home / ".claude").mkdir(parents=True, exist_ok=True)
+        (fake_home / ".gemini" / "config").mkdir(parents=True, exist_ok=True)
+        env = os.environ.copy()
+        env["HOME"] = str(fake_home)
+        env["TREE_HOME"] = str(self.vault)
+
+        # Default `install-skill` works in pure-skill mode and does NOT create ~/.local/bin/tree
+        inst = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "tree"), "install-skill"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(inst.returncode, 0, msg=inst.stderr)
+        self.assertFalse((fake_home / ".local" / "bin" / "tree").exists())
+        self.assertTrue((fake_home / ".claude" / "skills" / "tree").is_symlink())
+        self.assertTrue((fake_home / ".gemini" / "config" / "skills" / "tree").is_symlink())
+
+        # Global instruction block invokes embedded `scripts/tree` directly (no ~/.local/bin/tree dependency)
+        gemini_md = (fake_home / ".gemini" / "GEMINI.md").read_text(encoding="utf-8")
+        self.assertIn(f"python3 {SCRIPTS_DIR / 'tree'} context --no-always", gemini_md)
+        self.assertIn(f"python3 {SCRIPTS_DIR / 'tree'} rules", gemini_md)
+        self.assertIn(f"python3 {SCRIPTS_DIR / 'tree'} write", gemini_md)
+        self.assertNotIn("~/.local/bin/tree", gemini_md)
+        self.assertNotIn("尚未加入 PATH", inst.stdout)
+
+        # Standalone copied skill without TREE_HOME defaults to ~/Desktop/Tree (never scans cwd) and ignores `.md` dirs
+        import shutil
+        standalone_home = self.tmp_path / "standalone_home"
+        (standalone_home / "Desktop").mkdir(parents=True, exist_ok=True)
+        copied_skill = standalone_home / ".claude" / "skills" / "tree"
+        shutil.copytree(REPO_ROOT / "skills" / "tree", copied_skill)
+        neutral_cwd = self.tmp_path / "neutral_cwd"
+        neutral_cwd.mkdir(parents=True, exist_ok=True)
+        (standalone_home / "Desktop" / "Tree" / "02-我的思考" / "fake_dir.md").mkdir(parents=True, exist_ok=True)
+        env2 = {"PATH": "/usr/bin:/bin", "HOME": str(standalone_home)}
+        init_res = subprocess.run(
+            [sys.executable, str(copied_skill / "scripts" / "tree"), "init"],
+            cwd=str(neutral_cwd),
+            capture_output=True,
+            text=True,
+            env=env2,
+        )
+        self.assertEqual(init_res.returncode, 0, msg=init_res.stderr)
+        self.assertTrue((standalone_home / "Desktop" / "Tree" / ".tree" / "config.json").is_file())
+        self.assertNotIn("./bin/tree", init_res.stdout)
+        ctx_res = subprocess.run(
+            [sys.executable, str(copied_skill / "scripts" / "tree"), "context"],
+            cwd=str(neutral_cwd),
+            capture_output=True,
+            text=True,
+            env=env2,
+        )
+        self.assertEqual(ctx_res.returncode, 0, msg=ctx_res.stderr)
+        self.assertIn(str((standalone_home / "Desktop" / "Tree").resolve()), ctx_res.stdout)
 
 
 if __name__ == "__main__":

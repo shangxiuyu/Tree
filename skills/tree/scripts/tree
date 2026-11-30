@@ -54,7 +54,6 @@ README_READ_TTL_SECONDS = 7200  # 2 hours
 RESERVED_TOP_DIRS = {
     ".tree",
     ".git",
-    "outputs",
     "seed",
     "bin",
     "skills",
@@ -843,16 +842,22 @@ def _is_temp_path(p: Path) -> bool:
     return any(resolved == r or resolved.startswith(r + os.sep) for r in tmp_roots)
 
 
+def _default_tree_root(home: Path | None = None) -> Path:
+    """Default personal Tree location: ~/Desktop/Tree (falls back to ~/Tree if Desktop does not exist)."""
+    h = (home or Path.home()).expanduser().resolve()
+    desktop = h / "Desktop"
+    return (desktop / "Tree") if desktop.is_dir() else (h / "Tree")
+
+
 def _save_tree_home_pointer(root: Path) -> bool:
-    """Persist custom TREE_HOME path into `~/.config/tree/home` so bare `tree` commands resolve automatically."""
-    skill_dir = Path(__file__).resolve().parent.parent
-    default_vault = (skill_dir.parent.parent / "vault").resolve()
+    """Persist custom TREE_HOME path into `~/.config/tree/home` so bare commands resolve automatically."""
+    default_root = _default_tree_root()
     resolved = root.resolve()
     # Respect test isolation: only skip temp paths when TREE_CONFIG_HOME is not explicitly set
     if not os.environ.get("TREE_CONFIG_HOME") and _is_temp_path(resolved):
         return False
     pointer = _tree_home_pointer_file()
-    if resolved == default_vault:
+    if resolved == default_root:
         if pointer.is_file():
             try:
                 pointer.unlink()
@@ -870,9 +875,6 @@ def get_tree_root() -> Path:
     env_home = (os.environ.get("TREE_HOME") or "").strip()
     if env_home:
         return Path(env_home).expanduser().resolve()
-    skill_dir = Path(__file__).resolve().parent.parent
-    repo_root = skill_dir.parent.parent
-    vault_dir = repo_root / "vault"
     cwd = Path.cwd().resolve()
     home = Path.home().resolve()
     for candidate in (cwd, *cwd.parents):
@@ -888,12 +890,7 @@ def get_tree_root() -> Path:
                 return saved
         except Exception:
             pass
-    if (vault_dir / ".tree" / "config.json").is_file() or vault_dir.is_dir():
-        return vault_dir
-    # Only fall back to repo_root when running inside an actual Tree repository/vault (never e.g. ~/.claude)
-    if (repo_root / "bin" / "tree").exists() or (repo_root / ".tree" / "config.json").is_file():
-        return vault_dir if (repo_root / "bin" / "tree").exists() else repo_root
-    return Path.cwd().resolve()
+    return _default_tree_root(home)
 
 
 def now_iso() -> str:
@@ -1036,6 +1033,8 @@ def _iter_branch_pages(root: Path, b_dir: Path, include_readme: bool = False) ->
 
     pages: list[Path] = []
     for f in sorted(b_dir.rglob("*.md")):
+        if not f.is_file():
+            continue
         if not include_readme and f.name.lower() == "readme.md":
             continue
         if is_seed_branch:
@@ -1056,29 +1055,6 @@ def _iter_branch_pages(root: Path, b_dir: Path, include_readme: bool = False) ->
             continue
         pages.append(f)
     return pages
-
-
-def _seed_default_vault_skills(root: Path, only_skill: str = "") -> list[str]:
-    """Copy bundled default Skill templates from `assets/default-skills/` into the norms branch if missing."""
-    assets_skills = Path(__file__).resolve().parent.parent / "assets" / "default-skills"
-    if not assets_skills.is_dir():
-        return []
-    branches = get_branches(root)
-    roles = get_branch_roles(root, branches)
-    work_branch = next((b for b in branches if b in roles["norms"]), "04-我如何工作")
-    work_dir = root / work_branch
-    work_dir.mkdir(parents=True, exist_ok=True)
-    created: list[str] = []
-    for src_dir in sorted(assets_skills.iterdir()):
-        if not src_dir.is_dir() or not (src_dir / "SKILL.md").is_file():
-            continue
-        if only_skill and src_dir.name != only_skill:
-            continue
-        dst_dir = work_dir / src_dir.name
-        if not dst_dir.exists():
-            shutil.copytree(src_dir, dst_dir)
-            created.append(f"{work_branch}/{src_dir.name}")
-    return created
 
 
 def _strip_md_summary_syntax(text: str) -> str:
@@ -1214,7 +1190,6 @@ def cmd_init(root: Path, _args: argparse.Namespace) -> None:
             ".DS_Store",
             ".tree/audit.jsonl",
             ".tree/sync.log",
-            "outputs/",
         ]
         if (root / "bin").exists():
             ig_lines.append("bin/__pycache__/")
@@ -1237,7 +1212,14 @@ def cmd_init(root: Path, _args: argparse.Namespace) -> None:
                 "- 标有 `#note` 的用户手写原稿未经要求不擅改。\n",
                 encoding="utf-8",
             )
-    seeded_skills = _seed_default_vault_skills(root)
+    template_daily = Path(__file__).resolve().parent.parent / "assets" / "DAILY_TEMPLATE.md"
+    if template_daily.is_file():
+        roles = get_branch_roles(root, branches)
+        work_branch = next((b for b in branches if b in roles["norms"]), "04-我如何工作")
+        daily_doc = root / work_branch / "人生日历.md"
+        if not daily_doc.exists():
+            daily_doc.parent.mkdir(parents=True, exist_ok=True)
+            daily_doc.write_text(template_daily.read_text(encoding="utf-8"), encoding="utf-8")
     init_git_warn = ""
     if not (root / ".git").exists():
         git_run(root, ["init", "-q"])
@@ -1249,13 +1231,12 @@ def cmd_init(root: Path, _args: argparse.Namespace) -> None:
     print(f"✅ Tree 已初始化于: {root}")
     if saved_ptr:
         print(f"📍 已记录默认知识库路径至 `{_tree_home_pointer_file()}`（此后可直接运行 `tree` 命令，无需每次传 TREE_HOME）")
-    if seeded_skills:
-        print(f"🧩 已在知识库内预置个人工作流模板: {', '.join(seeded_skills)}（未注册到全局客户端，可直接按需自定义）")
     if init_git_warn:
         print(f"⚠️ 初始 Git 提交未完成：{init_git_warn}", file=sys.stderr)
     which_tree = shutil.which("tree")
     this_script = Path(__file__).resolve()
-    install_cmd = "tree install-skill" if (which_tree and Path(which_tree).resolve() == this_script) else "./bin/tree install-skill"
+    script_arg = f'"{this_script}"' if " " in str(this_script) else str(this_script)
+    install_cmd = "tree install-skill" if (which_tree and Path(which_tree).resolve() == this_script) else f"python3 {script_arg} install-skill"
     print(f"👉 下一步：运行 `{install_cmd}` 挂载到本机 AI 客户端，随后打开任意 AI 对话发送「帮我扫描本机记忆并初始化 Tree」。")
 
 
@@ -1475,11 +1456,13 @@ def cmd_install_skill(root: Path, args: argparse.Namespace) -> None:
     force = bool(getattr(args, "force", False))
     home = Path.home().expanduser().resolve()
 
-    # 1. Link CLI executable into bin_dir (default ~/.local/bin/tree)
-    bin_dir = Path(args.bin_dir).expanduser() if getattr(args, "bin_dir", "") else (home / ".local" / "bin")
+    # 1. Optional global CLI symlink (only when explicitly requested via `--with-cli` or `--bin-dir`)
+    custom_bin_dir = (getattr(args, "bin_dir", "") or "").strip()
+    want_cli_link = bool(getattr(args, "with_cli", False)) or bool(custom_bin_dir)
+    bin_dir = Path(custom_bin_dir).expanduser() if custom_bin_dir else (home / ".local" / "bin")
     cli_link = bin_dir / "tree"
-    print(f"🌱 Tree 安装向导（最小足迹模式{' · DRY-RUN 预览' if dry_run else ''}）")
-    print(f"   CLI 源码: {script_path}")
+    print(f"🌱 Tree 安装向导（纯 Skill 最小足迹模式{' · DRY-RUN 预览' if dry_run else ''}）")
+    print(f"   内置脚本: {script_path}")
     print(f"   Skill 源: {skill_src}\n")
 
     if not dry_run:
@@ -1487,21 +1470,26 @@ def cmd_install_skill(root: Path, args: argparse.Namespace) -> None:
             script_path.chmod(script_path.stat().st_mode | 0o111)
         except Exception:
             pass
-        bin_dir.mkdir(parents=True, exist_ok=True)
-        if cli_link.is_symlink() or (cli_link.exists() and force):
-            if cli_link.is_dir() and not cli_link.is_symlink():
-                print(f"⚠️ 跳过 CLI 软链（目标已是目录）: {cli_link}")
-            else:
-                cli_link.unlink()
+
+    if want_cli_link:
+        if not dry_run:
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            if cli_link.is_symlink() or (cli_link.exists() and force):
+                if cli_link.is_dir() and not cli_link.is_symlink():
+                    print(f"⚠️ 跳过 CLI 软链（目标已是目录）: {cli_link}")
+                else:
+                    cli_link.unlink()
+                    cli_link.symlink_to(script_path)
+                    print(f"✅ 已更新全局 CLI 软链: {cli_link} -> {script_path}")
+            elif not cli_link.exists():
                 cli_link.symlink_to(script_path)
-                print(f"✅ 已更新 CLI 软链: {cli_link} -> {script_path}")
-        elif not cli_link.exists():
-            cli_link.symlink_to(script_path)
-            print(f"✅ 已创建 CLI 软链: {cli_link} -> {script_path}")
+                print(f"✅ 已创建全局 CLI 软链: {cli_link} -> {script_path}")
+            else:
+                print(f"ℹ️ 全局 CLI 目标已存在（保留未覆盖，加 --force 可覆盖）: {cli_link}")
         else:
-            print(f"ℹ️ CLI 目标已存在（保留未覆盖，加 --force 可覆盖）: {cli_link}")
+            print(f"[DRY-RUN] 将创建全局 CLI 软链: {cli_link} -> {script_path}")
     else:
-        print(f"[DRY-RUN] 将创建 CLI 软链: {cli_link} -> {script_path}")
+        print("ℹ️ 已跳过全局 CLI 软链（纯 Skill 模式直接调用内置 `scripts/tree`，如需终端手敲 `tree` 可加 `--with-cli`）")
 
     # 2. Mount ONLY the core `tree` skill (personal workflow skills inside `04-我如何工作/` stay inside the vault)
     skill_sources: list[tuple[str, Path]] = [(skill_src.name, skill_src)]
@@ -1588,8 +1576,8 @@ def cmd_install_skill(root: Path, args: argparse.Namespace) -> None:
             }.get(st, st)
             print(f"  {prefix}{label:<24} {status_cn} -> {fp}")
 
-    # 4. Universal Environment Self-Healing (Shell RC PATH check + WorkBuddy Sandbox allowlist + Pending edit reconcile)
-    rc_repairs = tree_focus.check_and_repair_shell_rc_path(home=home, dry_run=dry_run)
+    # 4. Universal Environment Self-Healing (WorkBuddy Sandbox allowlist + Pending edit reconcile; Shell RC PATH only when `--with-cli`)
+    rc_repairs = tree_focus.check_and_repair_shell_rc_path(home=home, dry_run=dry_run) if want_cli_link else []
     wb_updated, wb_msg = tree_focus.ensure_workbuddy_sandbox_allow_write(root, home=home, dry_run=dry_run)
     if rc_repairs or wb_updated:
         print("\n🛠️ 宿主环境与沙盒自适应修复：")
@@ -1605,25 +1593,26 @@ def cmd_install_skill(root: Path, args: argparse.Namespace) -> None:
         if reconciled:
             print(f"  🔄 已自动收拢并提交 {len(reconciled)} 处宿主直接文件编辑: {', '.join(reconciled)}")
     elif not vault_initialized:
-        print(f"💡 提示：知识库 `{root}` 尚未初始化；可运行 `tree init` 创建默认目录与维护契约。")
+        print(f"💡 提示：知识库 `{root}` 尚未初始化；可运行 `python3 {script_path} init` 创建默认目录与维护契约。")
 
-    shell_rc = "~/.bashrc" if "bash" in os.environ.get("SHELL", "") else "~/.zshrc"
-    path_env = os.environ.get("PATH", "").split(os.pathsep)
-    which_tree = shutil.which("tree")
-    this_script = Path(__file__).resolve()
-    if which_tree and Path(which_tree).resolve() != this_script:
-        print(
-            f"⚠️ 检测到系统同名命令冲突：当前 `tree` 指向 `{which_tree}`（而非 `{bin_dir / 'tree'}`）。\n"
-            f"   请在 `{shell_rc}` 中将 `{bin_dir}` 置于 PATH 最前：`export PATH=\"{bin_dir}:$PATH\"`，随后执行 `source {shell_rc}`；或始终使用 `{bin_dir / 'tree'}`。"
-        )
-    elif str(bin_dir) not in path_env and str(bin_dir.resolve()) not in path_env:
-        print(f"💡 提示：`{bin_dir}` 尚未加入 PATH，可在 `{shell_rc}` 添加：`export PATH=\"{bin_dir}:$PATH\"`")
+    if want_cli_link:
+        shell_rc = "~/.bashrc" if "bash" in os.environ.get("SHELL", "") else "~/.zshrc"
+        path_env = os.environ.get("PATH", "").split(os.pathsep)
+        which_tree = shutil.which("tree")
+        this_script = Path(__file__).resolve()
+        if which_tree and Path(which_tree).resolve() != this_script:
+            print(
+                f"⚠️ 检测到系统同名命令冲突：当前 `tree` 指向 `{which_tree}`（而非 `{bin_dir / 'tree'}`）。\n"
+                f"   请在 `{shell_rc}` 中将 `{bin_dir}` 置于 PATH 最前：`export PATH=\"{bin_dir}:$PATH\"`，随后执行 `source {shell_rc}`；或始终使用 `{bin_dir / 'tree'}`。"
+            )
+        elif str(bin_dir) not in path_env and str(bin_dir.resolve()) not in path_env:
+            print(f"💡 提示：`{bin_dir}` 尚未加入 PATH，可在 `{shell_rc}` 添加：`export PATH=\"{bin_dir}:$PATH\"`")
     if (home / ".cursor").is_dir() or (home / ".trae").is_dir():
         print("ℹ️ 说明：Cursor / Trae 的全局用户规则由客户端内置管理，已为其挂载 Skill 入口；如需第 0 秒常驻底线，可在客户端 Rules 设置中按需粘贴。")
     if vault_initialized:
         print("\n🚀 接下来可以立刻体验：")
-        print("  1. 打开任意已挂载的 AI 客户端，直接发送：「帮我扫描本机记忆并初始化 Tree」")
-        print("  2. 日常可直接用 Obsidian / VS Code 浏览知识库，或运行 `tree lint` / `tree log` 检查结构与演进")
+        print(f"  1. 知识库位于 `{root}`，可直接用 Finder / Obsidian / VS Code 打开浏览或编辑")
+        print("  2. 打开任意已挂载的 AI 客户端，直接发送：「帮我扫描本机记忆并初始化 Tree」")
     if not dry_run and vault_initialized:
         log_audit(root, "install_skill", str(skill_src), detail=f"mounted={mounted}")
 
@@ -2126,7 +2115,7 @@ def cmd_rules(root: Path, args: argparse.Namespace) -> None:
 
 
 def _validate_write_rel_path(rel_clean: str) -> None:
-    """Block writing to reserved system dirs (`.git`, `.tree`, `outputs`, etc.) and stray root files other than README.md."""
+    """Block writing to reserved system dirs (`.git`, `.tree`, etc.) and stray root files other than README.md."""
     if rel_clean.lower() == "readme.md":
         return
     parts = [p for p in rel_clean.split("/") if p]
@@ -2135,8 +2124,7 @@ def _validate_write_rel_path(rel_clean: str) -> None:
     top = parts[0]
     write_blocked_top = (RESERVED_TOP_DIRS - {"seed"})
     if top.startswith(".") or top in write_blocked_top:
-        extra_hint = "（快变量与衍生文件请直接写入磁盘，勿用 `tree write` 入树）" if top == "outputs" else ""
-        raise ValueError(f"禁止向系统保留目录 `{top}/` 写入内容页{extra_hint}")
+        raise ValueError(f"禁止向系统保留目录 `{top}/` 写入内容页")
     if any(p.startswith(".") for p in parts):
         raise ValueError(f"禁止向隐藏路径 `{rel_clean}` 写入内容页")
 
@@ -2982,7 +2970,6 @@ def _ensure_sync_gitignore(root: Path) -> None:
         ".DS_Store",
         ".tree/audit.jsonl",
         ".tree/sync.log",
-        "outputs/",
     ]
     if (root / "bin").exists():
         entries.append("bin/__pycache__/")
@@ -3481,8 +3468,9 @@ def main() -> None:
     sub = parser.add_subparsers(dest="cmd")
 
     sub.add_parser("init", help="初始化 Tree 四维默认骨架、根契约 README.md 与 Git 仓库")
-    p_inst = sub.add_parser("install-skill", help="一键挂载 tree CLI、Skill 与全局指令受控块到本机已存在的 Agent 目录（最小足迹原则）")
-    p_inst.add_argument("--bin-dir", default="", help="CLI 软链目录（默认 ~/.local/bin）")
+    p_inst = sub.add_parser("install-skill", help="一键挂载 Tree Skill 与全局指令受控块到本机已存在的 Agent 目录（纯 Skill 零全局 CLI 依赖）")
+    p_inst.add_argument("--with-cli", action="store_true", help="可选：额外在 ~/.local/bin/tree 创建全局 CLI 软链，便于终端直接手敲 tree")
+    p_inst.add_argument("--bin-dir", default="", help="可选：指定全局 CLI 软链目录（传入即启用 CLI 软链）")
     p_inst.add_argument("--target", default="", help="额外指定的 skills 目录路径")
     p_inst.add_argument("--dry-run", action="store_true", help="仅预览将挂载哪些目录，不实际写入")
     p_inst.add_argument("--force", action="store_true", help="强制覆盖已存在的非软链目标")
