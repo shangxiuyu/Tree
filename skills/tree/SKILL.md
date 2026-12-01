@@ -28,11 +28,12 @@ tree recent [--days 14]                                    # 查看近期更新�
   tree chat read "<source>:<id前缀>" [--turns 24] [--raw-code] # 拉取去噪脱敏后的双边完整对话
   ```
 - **新库破土与历史迁移**（`tree context` 提示 `幼苗未破土` 或用户要求初始化/导入旧记忆时）：
-  1. 先只读探测本机 12 个内置源（11 款本地 AI 客户端 + Chrome）：`tree seed scan`，再给用户 **3 选 1**（不抛连环问卷）：
+  1. 若本机尚未初始化知识库或未挂载全局受控块（例如通过 Skill 市场单独安装），先执行 `tree init` 与 `tree install-skill`（自动将 `TREE-CONTEXT` 注入 `CLAUDE.md` / `GEMINI.md` 等全局指令文件）。
+  2. 先只读探测本机 12 个内置源（11 款本地 AI 客户端 + Chrome）：`tree seed scan`，再给用户 **3 选 1**（不抛连环问卷）：
      - **A. 本地迁移（推荐）**：经用户授权后执行 `tree seed extract --days 60`（或导入导出包 `tree seed import "<路径>" --label "<来源>"`），读取 `.tree/staging/00-manifest.md`，配合 `tree seed read "<路径>"` 按需精读本地记忆，并一并调用当前宿主已挂载的其他个人数据源工具补齐上下文；用户确认草案后落盘，最后 `tree seed clear` 清空暂存区。
      - **B. 极速口述**：一次只问 3 个问题（① 基本信息与沟通忌讳；② 当前在推的 1~3 件事及路径；③ 现有做事规矩）。
      - **C. 边干活边种**：先处理手头任务，后续协作中自然沉淀。
-  2. 查看采集游标与暂存状态：`tree seed status`。
+  3. 查看采集游标与暂存状态：`tree seed status`。
 
 ## 3. 安全写回与结构维护
 优先走 `tree` CLI 以自动完成写前打卡、防截断保护、双链同步与 Git 提交（仅当宿主无 Shell 工具或沙盒拦截 CLI 时，降级为先用文件工具完整读取 `README.md` 与目标原页，再直接编辑 `.md`）：

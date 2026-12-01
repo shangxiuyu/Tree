@@ -185,7 +185,8 @@ def _safe_fromtimestamp(raw_ts: Any, fmt: str = "%Y-%m-%d", fallback: str = "rec
 
 
 def _connect_sqlite_ro(db_path: str | Path, timeout: float = 1.0) -> sqlite3.Connection:
-    return sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=timeout)
+    uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
+    return sqlite3.connect(uri, uri=True, timeout=timeout)
 
 
 def _has_substantive_memory_content(p: Path) -> bool:
@@ -581,6 +582,8 @@ def get_eden_db_path() -> Path | None:
     candidates = [
         home / "Library/Application Support/ahub-desktop/ahub.db",
         home / "Library/Application Support/eden/ahub.db",
+        home / "AppData/Roaming/ahub-desktop/ahub.db",
+        home / "AppData/Roaming/eden/ahub.db",
         home / ".eden/ahub.db",
     ]
     valid = [p for p in candidates if p.is_file() and p.stat().st_size > 0]
@@ -2117,7 +2120,7 @@ def write_staging_manifest(root: Path, files_meta: list[dict[str, Any]]) -> Path
             "   - **本地记忆**：已全量索引在 `memories-index.md`。先挑出全局画像、活跃项目与近期高价值记录，直接读原文件或用 `tree seed read \"<文件路径>\"`（自动脱敏）。",
             "   - **历史对话**：`chats-*.md` 默认只抽人类发言流用于初筛；遇到缺 AI 回复看不清上下文的场次，按标题里的 `` `ref: <source>:<id前缀>` `` 执行 `tree chat read \"<source>:<id前缀>\" --turns 30` 拉取双边对话。",
             "   - **当前工具独有的个人数据源**：若当前宿主连着其他 AI 看不到的外部数据（电商、外卖买菜、运动健康、笔记、播客等），一并调用提炼稳定的习惯、入口线索和后续别的 AI 也用得上的日常记录。",
-            "3. **合并碎片，补齐全貌**：严禁把几段聊天碎片直接拼成一页；整理长期项目时结合 `--location` 目录已有文档还原来龙去脉；素材不足先问用户，不脑补。",
+            "3. **宁少勿空，拒绝填空式拼凑**：破土不是把 `01~04` 填满的填空题——宁可首批只落盘 5~8 篇有来龙去脉、经得起细读的扎实页面，也不要凑十几篇干瘪提纲。写核心 `02` 认知页或 `03` 项目页前，若 `chats-*.md` 只有单边片段，必须先用 `tree chat read` 或 `--location` 目录文档还原完整上下文；多个不相关项目的一闪念严禁硬拼成一篇《xxx方法论》，素材不足的半成品原样放 `02/灵感与点子` 或留作待确认问题，绝不脑补。",
             "4. **确认后落盘并清理**：呈报破土草案经用户拍板后逐页 `tree write`，完成后执行 `tree seed clear` 清空 `.tree/staging/` 临时文件。",
         ]
     )

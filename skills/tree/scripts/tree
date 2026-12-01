@@ -1530,10 +1530,18 @@ def cmd_install_skill(root: Path, args: argparse.Namespace) -> None:
                 print(f"  [DRY-RUN] {tag:<34} -> {link_path}")
                 mounted += 1
                 continue
+            def _link_or_copy_skill(dst: Path, src: Path) -> str:
+                try:
+                    dst.symlink_to(src, target_is_directory=True)
+                    return ""
+                except (OSError, NotImplementedError):
+                    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+                    return "·复制模式"
+
             if link_path.is_symlink():
                 link_path.unlink()
-                link_path.symlink_to(s_src)
-                print(f"  ✅ {tag:<34} (已更新) -> {link_path}")
+                mode_note = _link_or_copy_skill(link_path, s_src)
+                print(f"  ✅ {tag:<34} (已更新{mode_note}) -> {link_path}")
                 mounted += 1
             elif link_path.exists():
                 if force:
@@ -1541,14 +1549,14 @@ def cmd_install_skill(root: Path, args: argparse.Namespace) -> None:
                         shutil.rmtree(link_path)
                     else:
                         link_path.unlink()
-                    link_path.symlink_to(s_src)
-                    print(f"  ✅ {tag:<34} (已覆盖) -> {link_path}")
+                    mode_note = _link_or_copy_skill(link_path, s_src)
+                    print(f"  ✅ {tag:<34} (已覆盖{mode_note}) -> {link_path}")
                     mounted += 1
                 else:
                     print(f"  ℹ️ {tag:<34} (已存在非软链目录，跳过；加 --force 覆盖) -> {link_path}")
             else:
-                link_path.symlink_to(s_src)
-                print(f"  ✅ {tag:<34} (已挂载) -> {link_path}")
+                mode_note = _link_or_copy_skill(link_path, s_src)
+                print(f"  ✅ {tag:<34} (已挂载{mode_note}) -> {link_path}")
                 mounted += 1
 
     print(f"\n完成：已处理 {mounted} 项 Skill 挂载，跳过 {skipped} 个本机未安装的工具。")

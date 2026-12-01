@@ -28,14 +28,20 @@
 
 ## 30 秒快速上手
 
-环境要求：**Python ≥ 3.9** 与 **Git**（100% Python 标准库实现，零第三方依赖，macOS / Linux 开箱即用）。以下两种方式任选其一，点击代码块右上角即可一键复制：
+环境要求：**Python ≥ 3.9** 与 **Git**（100% Python 标准库实现，零第三方依赖，支持 macOS / Linux / Windows）。以下两种方式任选其一，点击代码块右上角即可一键复制：
 
 ### 方式一：终端一行命令安装
 
 打开终端粘贴回车，一步完成克隆、初始化与纯 Skill 客户端挂载（无需配置 `PATH`，装完向任意 AI 发送 `帮我扫描本机记忆并初始化 Tree` 即可破土）：
 
+**macOS / Linux：**
 ```bash
 git clone https://github.com/shangxiuyu/Tree.git ~/Tree && python3 ~/Tree/skills/tree/scripts/tree init && python3 ~/Tree/skills/tree/scripts/tree install-skill
+```
+
+**Windows (PowerShell)：**
+```powershell
+git clone https://github.com/shangxiuyu/Tree.git "$HOME\Tree"; python "$HOME\Tree\skills\tree\scripts\tree" init; python "$HOME\Tree\skills\tree\scripts\tree" install-skill
 ```
 
 ### 方式二：复制提示词，交给 AI 全自动搞定

@@ -998,7 +998,7 @@ def render_global_instruction_block(
         "> **跨 AI 共享的个人上下文与知识底座**（请勿手改本受控块）：",
         "> - **第 0 秒底线**：以下 `always: true` 核心画像默认生效，无需重复加载。",
         f"> - **第 1 秒对焦**：涉及具体项目、方案写作、部署或历史决策时，首轮运行 `{env_prefix}{tree_cmd} context --no-always -q \"<关键词>\"` 按需点亮上下文。",
-        f"> - **写回 Tree（不散落在宿主私有记忆）**：对话中出现值得长期沉淀的个人上下文、知识资料或对 AI 的纠偏时，先运行 `{env_prefix}{tree_cmd} rules` 对齐规则，再用 `{env_prefix}{tree_cmd} write` 维护（无 Shell 或沙盒异常时，可降级先读 `{tree_root}/README.md` 再直接编辑 `{tree_root}` 下对应 `.md`）。",
+        f"> - **写回 Tree（不散落在宿主私有记忆）**：对话中出现值得长期沉淀的个人上下文、有参考/收藏价值的外部资料与工作流、或对 AI 的纠偏时（哪怕用户未明说“记住”，AI 亦应主动判断价值），先运行 `{env_prefix}{tree_cmd} rules` 对齐规则，再用 `{env_prefix}{tree_cmd} write` 维护（无 Shell 或沙盒异常时，可降级先读 `{tree_root}/README.md` 再直接编辑 `{tree_root}` 下对应 `.md`）。",
         "",
     ]
 
