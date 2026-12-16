@@ -1,6 +1,6 @@
 ---
 name: tree
-description: 个人上下文操作系统（Tree Personal Context OS）。用于：(1) 按需查询用户的真实个人上下文（身份、思考、在推事项、做事方式与生活细节等）；(2) 获取并接力用户在本机其他 AI 客户端（Claude Code / Cursor / Codex / Trae / 豆包等）的聊天记录与历史记忆；(3) 当对话出现值得沉淀的个人事实、判断、偏好、生活记录、对 AI 的纠偏或目录调整时，通过 `tree` CLI 安全维护本地知识库。
+description: 个人上下文操作系统（Tree Personal Context OS）。用于：(1) 按需查询用户的真实个人上下文（身份、思考、在推事项、做事方式与生活细节等）；(2) 获取并接力用户在本机其他 AI 客户端（Claude Code / Cursor / Codex / Trae / 豆包 / 微信小微等）的聊天记录与历史记忆；(3) 当对话出现值得沉淀的个人事实、判断、偏好、生活记录、对 AI 的纠偏或目录调整时，通过 `tree` CLI 安全维护本地知识库。
 ---
 
 # Tree Skill 操作指南
@@ -26,14 +26,19 @@ tree recent [--days 14]                                    # 查看近期更新�
   ```bash
   tree chat list [--source cursor,claude --query "<关键词>" -n 15]
   tree chat read "<source>:<id前缀>" [--turns 24] [--raw-code] # 拉取去噪脱敏后的双边完整对话
+  tree signals [--date YYYY-MM-DD] [--format md|json]          # 统一逻辑日信号包（04:00切日 · 跨客户端会话 + 活跃Git + .tree/signals/收件箱）
+  tree signals ingest --stdin                                  # 外部宿主/插件向 .tree/signals/YYYY-MM-DD.jsonl 幂等投递信号
   ```
 - **新库破土与历史迁移**（`tree context` 提示 `幼苗未破土` 或用户要求初始化/导入旧记忆时）：
   1. 若本机尚未初始化知识库或未挂载全局受控块（例如通过 Skill 市场单独安装），先执行 `tree init` 与 `tree install-skill`（自动将 `TREE-CONTEXT` 注入 `CLAUDE.md` / `GEMINI.md` 等全局指令文件）。
-  2. 先只读探测本机 12 个内置源（11 款本地 AI 客户端 + Chrome）：`tree seed scan`，再给用户 **3 选 1**（不抛连环问卷）：
-     - **A. 本地迁移（推荐）**：经用户授权后执行 `tree seed extract --days 60`（或导入导出包 `tree seed import "<路径>" --label "<来源>"`），读取 `.tree/staging/00-manifest.md`，配合 `tree seed read "<路径>"` 按需精读本地记忆，并一并调用当前宿主已挂载的其他个人数据源工具补齐上下文；用户确认草案后落盘，最后 `tree seed clear` 清空暂存区。
-     - **B. 极速口述**：一次只问 3 个问题（① 基本信息与沟通忌讳；② 当前在推的 1~3 件事及路径；③ 现有做事规矩）。
-     - **C. 边干活边种**：先处理手头任务，后续协作中自然沉淀。
-  3. 查看采集游标与暂存状态：`tree seed status`。
+  2. 先只读探测本机 13 个内置源（12 款本地 AI 客户端 + Chrome）：`tree seed scan`，按扫描结果压平回合、不抛官僚连环问卷：
+     - **已扫到本机记忆/对话时**：直接呈报高价值源清单与推荐提取方案，并附一句可选路径（“回复确认我就直接清洗提取并起草初始化方案；如果你更想直接口述 3 个问题或先干活边聊边种，也可以直接说”）。用户确认后执行 `tree seed extract --days 60`（或导入导出包 `tree seed import "<路径>" --label "<来源>"`），读取 `.tree/staging/00-manifest.md`，**务必下钻 `tree seed read` 与 `tree chat read` 还原多条主线的双边上下文**，并一并调用当前宿主已挂载的其他个人数据源工具补齐上下文；用户确认草案后逐页 `tree write` 落盘，最后 `tree seed clear` 清空暂存区。
+     - **本机几乎未发现本地源时（如纯网页版 AI 用户）**：不要只列一堆 `未发现`，直接切入 3 个低门槛具体问题（① 怎么称呼、目前做什么方向、最烦 AI 怎么回你？② 最近 1~3 个月真正在推的 1~3 件事？③ 有没有 ChatGPT/Claude/豆包导出包或 Obsidian/本地笔记目录想一并导入？），或按用户意愿先干活边聊边种。
+  3. **破土收尾即时兑现 + 引导开启每日蒸馏**：首批页面落盘并 `tree seed clear` 后，不要只丢一张文件列表；用熟人口径简短复述“我现在认识的你（你是谁、最近在推哪几条线、跟你协作最不能踩的坑是什么）”，附 **2 个精准补漏问题**，并顺手问一句「要不要帮你开启每天晚 9 点自动蒸馏全端聊天记录？」。
+  4. **每日自动蒸馏（路线一优先，路线二兜底）**：
+     - **路线一（优先，托管给宿主定时能力）**：若当前宿主支持定时任务（如 Antigravity `/schedule`、Eden、Hermes、OpenClaw 等），直接用宿主自带定时能力注册每日 21:00 执行的标准增量蒸馏任务（拉取 `tree signals` → 仅当 `has_user_activity` 为真时写入当日日报 `04-daily/YYYY-MM/YYYY-MM-DD.md`、更新已有项目进展与 `03-knowledge/ideas.md`；涉及改 `01-about-me/` 核心页或推翻旧结论的只写进日报「候选入树」待确认）。
+     - **路线二（兜底，纯终端无定时器宿主）**：若宿主无定时能力（如纯 Claude Code / Codex / Cursor），运行 `tree distill schedule --enable --time 21:00`（自动锁死本机 `claude`/`codex`/`gemini` 绝对路径，每 30 分钟零 Token 轻检，到点且有新人类活动才触发，休眠醒来自动补跑）；手动触发用 `tree distill [--dry-run]`，查看/关闭用 `tree distill schedule --status|--disable`。
+  5. 查看采集游标与暂存状态：`tree seed status`。
 
 ## 3. 安全写回与结构维护
 优先走 `tree` CLI 以自动完成写前打卡、防截断保护、双链同步与 Git 提交（仅当宿主无 Shell 工具或沙盒拦截 CLI 时，降级为先用文件工具完整读取 `README.md` 与目标原页，再直接编辑 `.md`）：

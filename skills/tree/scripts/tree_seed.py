@@ -12,8 +12,10 @@ Design principles:
 
 from __future__ import annotations
 
+import ctypes
 import datetime
 import hashlib
+import hmac
 import importlib
 import io
 import json
@@ -21,11 +23,13 @@ import os
 import re
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.parse
+import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter
 from pathlib import Path
@@ -500,6 +504,434 @@ def discover_douchat_sources() -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# WeChat Xiaowei (微信小微) Read-Only Local Decryption & Protobuf Parser
+# ---------------------------------------------------------------------------
+
+_XIAOWEI_PAGE_SZ = 4096
+_XIAOWEI_KEY_SZ = 32
+_XIAOWEI_SALT_SZ = 16
+_XIAOWEI_IV_SZ = 16
+_XIAOWEI_HMAC_SZ = 64
+_XIAOWEI_RESERVE_SZ = 80
+_XIAOWEI_SQLITE_HDR = b"SQLite format 3\x00"
+_XIAOWEI_CC_LIB: Any = None
+_XIAOWEI_CC_PROBED = False
+
+
+def _get_macos_common_crypto() -> Any:
+    global _XIAOWEI_CC_LIB, _XIAOWEI_CC_PROBED
+    if _XIAOWEI_CC_PROBED:
+        return _XIAOWEI_CC_LIB
+    _XIAOWEI_CC_PROBED = True
+    if sys.platform != "darwin":
+        return None
+    try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        lib.CCCrypt.argtypes = [
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_char_p, ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_char_p, ctypes.c_size_t,
+            ctypes.c_char_p, ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        lib.CCCrypt.restype = ctypes.c_int32
+        _XIAOWEI_CC_LIB = lib
+    except Exception:
+        _XIAOWEI_CC_LIB = None
+    return _XIAOWEI_CC_LIB
+
+
+def _xiaowei_aes_cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
+    lib = _get_macos_common_crypto()
+    if lib is None:
+        raise RuntimeError("macOS CommonCrypto unavailable")
+    out_buf = ctypes.create_string_buffer(len(data) + 32)
+    out_len = ctypes.c_size_t(0)
+    status = lib.CCCrypt(1, 0, 0, key, len(key), iv, data, len(data), out_buf, len(out_buf), ctypes.byref(out_len))
+    if status != 0:
+        raise RuntimeError(f"CCCrypt failed: {status}")
+    return out_buf.raw[:out_len.value]
+
+
+def _xiaowei_decrypt_db_to_cache(live_db: Path, enc_key_hex: str) -> Path | None:
+    """Read-only decrypt WeChat chatbot_message.db (+ valid WAL frames) to a local temp cache."""
+    if not live_db.is_file() or not enc_key_hex:
+        return None
+    try:
+        enc_key = bytes.fromhex(enc_key_hex)
+        if len(enc_key) != _XIAOWEI_KEY_SZ:
+            return None
+    except Exception:
+        return None
+
+    live_wal = Path(str(live_db) + "-wal")
+    st_db = live_db.stat()
+    st_wal = live_wal.stat() if live_wal.is_file() else None
+    sig = {
+        "db_mtime": st_db.st_mtime_ns,
+        "db_size": st_db.st_size,
+        "wal_mtime": st_wal.st_mtime_ns if st_wal else 0,
+        "wal_size": st_wal.st_size if st_wal else 0,
+    }
+    cache_dir = Path(tempfile.gettempdir()) / "tree_xiaowei_cache"
+    cache_id = short_hash(str(live_db))
+    cache_db = cache_dir / f"chatbot_{cache_id}.db"
+    cache_meta = cache_dir / f"chatbot_{cache_id}.meta.json"
+
+    if cache_db.is_file() and cache_meta.is_file():
+        try:
+            old_sig = json.loads(cache_meta.read_text(encoding="utf-8"))
+            if old_sig == sig:
+                return cache_db
+        except Exception:
+            pass
+
+    if _get_macos_common_crypto() is None:
+        return None
+
+    try:
+        sz = st_db.st_size
+        total_pages = sz // _XIAOWEI_PAGE_SZ
+        if total_pages < 1:
+            return None
+        with open(live_db, "rb") as fin:
+            p1 = fin.read(_XIAOWEI_PAGE_SZ)
+        if len(p1) < _XIAOWEI_PAGE_SZ:
+            return None
+        salt = p1[:_XIAOWEI_SALT_SZ]
+        mac_salt = bytes(b ^ 0x3A for b in salt)
+        mac_key = hashlib.pbkdf2_hmac("sha512", enc_key, mac_salt, 2, dklen=_XIAOWEI_KEY_SZ)
+        p1_hmac_data = p1[_XIAOWEI_SALT_SZ : _XIAOWEI_PAGE_SZ - _XIAOWEI_RESERVE_SZ + _XIAOWEI_IV_SZ]
+        p1_stored_hmac = p1[_XIAOWEI_PAGE_SZ - _XIAOWEI_HMAC_SZ : _XIAOWEI_PAGE_SZ]
+        hm = hmac.new(mac_key, p1_hmac_data, hashlib.sha512)
+        hm.update(struct.pack("<I", 1))
+        if not hmac.compare_digest(hm.digest(), p1_stored_hmac):
+            return None
+
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp_out = cache_dir / f"chatbot_{cache_id}.tmp.{os.getpid()}"
+        with open(live_db, "rb") as fin, open(tmp_out, "wb") as fout:
+            for pgno in range(1, total_pages + 1):
+                page = fin.read(_XIAOWEI_PAGE_SZ)
+                if len(page) < _XIAOWEI_PAGE_SZ:
+                    if not page:
+                        break
+                    page = page + b"\x00" * (_XIAOWEI_PAGE_SZ - len(page))
+                iv = page[_XIAOWEI_PAGE_SZ - _XIAOWEI_RESERVE_SZ : _XIAOWEI_PAGE_SZ - _XIAOWEI_RESERVE_SZ + _XIAOWEI_IV_SZ]
+                if pgno == 1:
+                    dec = _xiaowei_aes_cbc_decrypt(enc_key, iv, page[_XIAOWEI_SALT_SZ : _XIAOWEI_PAGE_SZ - _XIAOWEI_RESERVE_SZ])
+                    fout.write(_XIAOWEI_SQLITE_HDR + dec + b"\x00" * _XIAOWEI_RESERVE_SZ)
+                else:
+                    dec = _xiaowei_aes_cbc_decrypt(enc_key, iv, page[: _XIAOWEI_PAGE_SZ - _XIAOWEI_RESERVE_SZ])
+                    fout.write(dec + b"\x00" * _XIAOWEI_RESERVE_SZ)
+
+        # Best-effort apply committed WAL frames if active
+        if live_wal.is_file():
+            try:
+                wal_data = live_wal.read_bytes()
+                if len(wal_data) > 32:
+                    _magic, _fmt, pagesz, _ckpt, salt1, salt2, _ck1, _ck2 = struct.unpack(">IIIIIIII", wal_data[:32])
+                    if pagesz == _XIAOWEI_PAGE_SZ:
+                        frame_sz = 24 + _XIAOWEI_PAGE_SZ
+                        n_frames = (len(wal_data) - 32) // frame_sz
+                        pending: list[tuple[int, bytes]] = []
+                        committed: list[tuple[int, bytes]] = []
+                        for i in range(n_frames):
+                            off = 32 + i * frame_sz
+                            pgno, db_sz, fsalt1, fsalt2, _fck1, _fck2 = struct.unpack(">IIIIII", wal_data[off : off + 24])
+                            if fsalt1 != salt1 or fsalt2 != salt2 or pgno < 1:
+                                break
+                            page = wal_data[off + 24 : off + 24 + _XIAOWEI_PAGE_SZ]
+                            pending.append((pgno, page))
+                            if db_sz > 0:
+                                committed.extend(pending)
+                                pending.clear()
+                        if committed:
+                            with open(tmp_out, "r+b") as df:
+                                for pgno, page in committed:
+                                    iv = page[_XIAOWEI_PAGE_SZ - _XIAOWEI_RESERVE_SZ : _XIAOWEI_PAGE_SZ - _XIAOWEI_RESERVE_SZ + _XIAOWEI_IV_SZ]
+                                    if pgno == 1:
+                                        dec = _XIAOWEI_SQLITE_HDR + _xiaowei_aes_cbc_decrypt(
+                                            enc_key, iv, page[_XIAOWEI_SALT_SZ : _XIAOWEI_PAGE_SZ - _XIAOWEI_RESERVE_SZ]
+                                        ) + b"\x00" * _XIAOWEI_RESERVE_SZ
+                                    else:
+                                        dec = _xiaowei_aes_cbc_decrypt(
+                                            enc_key, iv, page[: _XIAOWEI_PAGE_SZ - _XIAOWEI_RESERVE_SZ]
+                                        ) + b"\x00" * _XIAOWEI_RESERVE_SZ
+                                    df.seek((pgno - 1) * _XIAOWEI_PAGE_SZ)
+                                    df.write(dec)
+            except Exception:
+                pass
+
+        os.replace(tmp_out, cache_db)
+        cache_meta.write_text(json.dumps(sig), encoding="utf-8")
+        return cache_db
+    except Exception:
+        return None
+
+
+def _resolve_xiaowei_db() -> tuple[str, str]:
+    """Return (readable_sqlite_path, live_source_path) for WeChat Xiaowei chatbot_message.db."""
+    cfg_candidates: list[Path] = []
+    env_dir = os.environ.get("WECHAT_CLI_CONFIG_DIR", "").strip()
+    if env_dir:
+        cfg_candidates.append(Path(env_dir).expanduser())
+    cfg_candidates.append(Path.home() / ".wechat-cli")
+
+    for cfg_dir in cfg_candidates:
+        if not cfg_dir.is_dir():
+            continue
+        cfg_file = cfg_dir / "config.json"
+        keys_file = cfg_dir / "all_keys.json"
+        live_db: Path | None = None
+        if cfg_file.is_file():
+            try:
+                cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+                db_dir = cfg.get("db_dir")
+                if db_dir:
+                    cand = Path(db_dir) / "chatbot" / "chatbot_message.db"
+                    if cand.is_file():
+                        live_db = cand
+            except Exception:
+                pass
+        if live_db and keys_file.is_file():
+            try:
+                keys = json.loads(keys_file.read_text(encoding="utf-8"))
+                kinfo = keys.get("chatbot/chatbot_message.db") or keys.get("chatbot_message.db")
+                enc_hex = kinfo.get("enc_key", "") if isinstance(kinfo, dict) else ""
+                cached = _xiaowei_decrypt_db_to_cache(live_db, enc_hex)
+                if cached and cached.is_file():
+                    return str(cached), str(live_db)
+            except Exception:
+                pass
+        # Fallback: already-decrypted copy maintained by wechat-cli
+        dec_fallback = cfg_dir / "decrypted" / "chatbot" / "chatbot_message.db"
+        if dec_fallback.is_file() and dec_fallback.stat().st_size > 0:
+            return str(dec_fallback), str(live_db or dec_fallback)
+    return "", ""
+
+
+def _pb_read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    n = len(buf)
+    while pos < n:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+        if shift > 70:
+            break
+    raise ValueError("invalid varint")
+
+
+def _pb_parse_fields(buf: bytes, depth: int = 0, max_depth: int = 6) -> list[tuple[int, str, Any]] | None:
+    pos = 0
+    n = len(buf)
+    fields: list[tuple[int, str, Any]] = []
+    while pos < n:
+        try:
+            tag, pos = _pb_read_varint(buf, pos)
+        except Exception:
+            return None
+        fnum = tag >> 3
+        wtype = tag & 0x7
+        if fnum <= 0 or fnum > 10000:
+            return None
+        if wtype == 0:
+            try:
+                val, pos = _pb_read_varint(buf, pos)
+                fields.append((fnum, "varint", val))
+            except Exception:
+                return None
+        elif wtype == 1:
+            if pos + 8 > n:
+                return None
+            fields.append((fnum, "64bit", buf[pos : pos + 8]))
+            pos += 8
+        elif wtype == 2:
+            try:
+                length, pos = _pb_read_varint(buf, pos)
+            except Exception:
+                return None
+            if pos + length > n:
+                return None
+            sub = buf[pos : pos + length]
+            pos += length
+            nested = _pb_parse_fields(sub, depth + 1, max_depth) if depth < max_depth and len(sub) >= 2 else None
+            if nested is not None:
+                fields.append((fnum, "msg", nested))
+            else:
+                try:
+                    s = sub.decode("utf-8")
+                    if all(c.isprintable() or c in "\r\n\t" for c in s):
+                        fields.append((fnum, "str", s))
+                    else:
+                        fields.append((fnum, "bytes", len(sub)))
+                except Exception:
+                    fields.append((fnum, "bytes", len(sub)))
+        elif wtype == 5:
+            if pos + 4 > n:
+                return None
+            fields.append((fnum, "32bit", buf[pos : pos + 4]))
+            pos += 4
+        else:
+            return None
+    return fields if pos == n and fields else None
+
+
+def _pb_collect_strings(fields: list[tuple[int, str, Any]], path: str = "") -> list[tuple[str, str]]:
+    res: list[tuple[str, str]] = []
+    for fnum, kind, val in fields:
+        p = f"{path}.{fnum}" if path else str(fnum)
+        if kind == "str":
+            res.append((p, val))
+        elif kind == "msg":
+            res.extend(_pb_collect_strings(val, p))
+    return res
+
+
+def _decode_xiaowei_message(buf: Any, msg_type: int) -> str:
+    """Extract clean human-readable text from WeChat Xiaowei card_wraplist_buffer."""
+    if not buf:
+        return ""
+    raw = buf if isinstance(buf, bytes) else str(buf).encode("utf-8", errors="ignore")
+
+    def _parse_appmsg_xml(xml_str: str) -> str:
+        try:
+            root = ET.fromstring(xml_str.strip())
+            title = (root.findtext(".//appmsg/title") or "").strip()
+            des = (root.findtext(".//appmsg/des") or "").strip()
+            if title:
+                return f"[转发文章] 《{title}》" + (f" — {des[:120]}" if des and des != title else "")
+        except Exception:
+            pass
+        return ""
+
+    if raw.lstrip().startswith(b"<msg>"):
+        parsed_xml = _parse_appmsg_xml(raw.decode("utf-8", errors="ignore"))
+        if parsed_xml:
+            return parsed_xml
+
+    fields = _pb_parse_fields(raw)
+    if fields:
+        strs = _pb_collect_strings(fields)
+        # 1. Check forwarded appmsg XML (usually at path 1.2 for type == 2)
+        for _p, s in strs:
+            if s.lstrip().startswith("<msg>"):
+                parsed_xml = _parse_appmsg_xml(s)
+                if parsed_xml:
+                    return parsed_xml
+        # 2. Primary text field in chatbot_message_v1 is path 1.16.2
+        primary = [s.strip() for p, s in strs if p == "1.16.2" and s.strip()]
+        if primary:
+            return "\n".join(primary)
+        # 3. Fallback: pick substantive text strings ignoring trace IDs / URLs / card tokens
+        fallback: list[str] = []
+        for _p, s in strs:
+            st = s.strip()
+            if len(st) < 2:
+                continue
+            if st.startswith(("aivoip_", "http://", "https://", "<wx_bot_mm_card>")):
+                continue
+            if re.fullmatch(r"[0-9a-fA-F_\-]{12,}", st) or st.isdigit():
+                continue
+            fallback.append(st)
+        if fallback:
+            return "\n".join(fallback[:3])
+    return ""
+
+
+def _load_xiaowei_sessions(db_path_str: str, gap_seconds: int = 1800) -> list[dict[str, Any]]:
+    """Load and group WeChat Xiaowei messages into logical conversation sessions."""
+    if not db_path_str or not Path(db_path_str).is_file():
+        return []
+    try:
+        conn = _connect_sqlite_ro(db_path_str)
+        rows = conn.execute(
+            "SELECT create_time, direction, type, card_wraplist_buffer FROM chatbot_message_v1 ORDER BY create_time ASC"
+        ).fetchall()
+        conn.close()
+    except Exception:
+        return []
+
+    messages: list[tuple[float, str, str]] = []
+    for ts_raw, direction, mtype, buf in rows:
+        ts_sec = _ts_to_seconds(ts_raw or 0)
+        text = _decode_xiaowei_message(buf, int(mtype or 0))
+        if not text:
+            continue
+        role = "User" if int(direction or 0) == 1 else "小微"
+        messages.append((ts_sec, role, text))
+
+    if not messages:
+        return []
+
+    grouped: list[list[tuple[float, str, str]]] = []
+    cur_group: list[tuple[float, str, str]] = []
+    last_ts = 0.0
+    for msg in messages:
+        ts_sec = msg[0]
+        if cur_group and last_ts > 0 and (ts_sec - last_ts) > gap_seconds:
+            grouped.append(cur_group)
+            cur_group = []
+        cur_group.append(msg)
+        last_ts = ts_sec
+    if cur_group:
+        grouped.append(cur_group)
+
+    sessions: list[dict[str, Any]] = []
+    used_ids: set[str] = set()
+    for grp in grouped:
+        start_ts = grp[0][0]
+        end_ts = grp[-1][0]
+        base_id = _safe_fromtimestamp(start_ts, "%Y%m%d-%H%M", fallback=short_hash(str(start_ts))[:8])
+        sid = base_id
+        idx = 2
+        while sid in used_ids:
+            sid = f"{base_id}-{idx}"
+            idx += 1
+        used_ids.add(sid)
+
+        first_user = next((t for _, r, t in grp if r == "User"), grp[0][2])
+        title = redact_all(re.sub(r"\s+", " ", first_user).strip())[:60] or f"微信小微 {sid}"
+        sessions.append(
+            {
+                "id": sid,
+                "start_ts": start_ts,
+                "mtime": end_ts,
+                "title": title,
+                "turns": [(r, t) for _, r, t in grp],
+            }
+        )
+    sessions.sort(key=lambda x: x["mtime"], reverse=True)
+    return sessions
+
+
+def discover_xiaowei_sources() -> dict[str, Any]:
+    db_path, live_path = _resolve_xiaowei_db()
+    sessions = _load_xiaowei_sessions(db_path) if db_path else []
+    latest_date = ""
+    if sessions:
+        latest_date = _safe_fromtimestamp(sessions[0]["mtime"], "%Y-%m-%d", fallback="")
+    elif live_path and Path(live_path).is_file():
+        latest_date = file_mtime_iso(Path(live_path))
+    return {
+        "id": "xiaowei",
+        "name": "微信小微 (WeChat AI)",
+        "available": bool(sessions),
+        "memory_files": [],
+        "db_path": db_path,
+        "live_path": live_path,
+        "chat_count": len(sessions),
+        "latest_date": latest_date,
+    }
+
+
 def get_trae_base_dir() -> Path | None:
     home = Path.home()
     candidates = [
@@ -679,6 +1111,82 @@ def discover_hermes_sources() -> dict[str, Any]:
     return {
         "id": "hermes",
         "name": "Hermes Agent",
+        "available": bool(memories or session_count > 0),
+        "memory_files": [str(p) for p in memories],
+        "db_path": db_path,
+        "chat_count": session_count,
+        "latest_date": latest_date,
+    }
+
+
+def _extract_minimax_msg_text(data_json: Any) -> str:
+    """Extract readable message text from MiniMax Code `local_runtime_message_rows.data_json`."""
+    if not data_json:
+        return ""
+    if isinstance(data_json, bytes):
+        data_json = data_json.decode("utf-8", errors="ignore")
+    if isinstance(data_json, str):
+        try:
+            obj = json.loads(data_json)
+        except Exception:
+            return ""
+    elif isinstance(data_json, dict):
+        obj = data_json
+    else:
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+    raw = obj.get("msg_content")
+    if raw is None:
+        raw = obj.get("content")
+    if raw is None:
+        raw = obj.get("text")
+    if isinstance(raw, str):
+        return raw.strip()
+    if isinstance(raw, list):
+        parts: list[str] = []
+        for item in raw:
+            if isinstance(item, str) and item.strip():
+                parts.append(item.strip())
+            elif isinstance(item, dict):
+                t = item.get("text") or item.get("content")
+                if isinstance(t, str) and t.strip():
+                    parts.append(t.strip())
+        return "\n".join(parts).strip()
+    return ""
+
+
+def discover_minimax_sources() -> dict[str, Any]:
+    env_dir = (os.environ.get("MINIMAX_DATA_DIR") or "").strip()
+    base = Path(env_dir).expanduser() if env_dir else (Path.home() / ".minimax")
+    memories: list[Path] = []
+    for rel in ("AGENTS.md",):
+        p = base / rel
+        if _has_substantive_memory_content(p):
+            memories.append(p)
+    db = base / "v2" / "sqlite" / "runtime-state.sqlite"
+    db_path = ""
+    session_count = 0
+    latest_date = ""
+    if db.is_file() and db.stat().st_size > 0:
+        db_path = str(db)
+        latest_date = file_mtime_iso(db)
+        try:
+            conn = _connect_sqlite_ro(db)
+            try:
+                row = conn.execute(
+                    "SELECT COUNT(DISTINCT session_id) FROM local_runtime_message_rows WHERE role = 'user'"
+                ).fetchone()
+                session_count = int(row[0]) if row else 0
+            finally:
+                conn.close()
+        except Exception:
+            pass
+    if not latest_date and memories:
+        latest_date = file_mtime_iso(memories[0])
+    return {
+        "id": "minimax",
+        "name": "MiniMax Code",
         "available": bool(memories or session_count > 0),
         "memory_files": [str(p) for p in memories],
         "db_path": db_path,
@@ -943,8 +1451,175 @@ def extract_chrome_context(
     return body_text, total_items, [fp]
 
 
+def _iter_automation_files() -> list[tuple[str, Path]]:
+    """Collect candidate scheduled task / automation definition files across common local AI clients."""
+    home = Path.home()
+    candidates: list[tuple[str, Path]] = []
+    dir_specs = [
+        ("Hermes Cron", home / ".hermes" / "cron"),
+        ("Claude Tasks", home / ".claude" / "tasks"),
+        ("Claude Automations", home / ".claude" / "automations"),
+        ("Codex Automations", home / ".codex" / "automations"),
+        ("Codex Cron", home / ".codex" / "cron"),
+        ("OpenClaw Cron", home / ".openclaw" / "cron"),
+        ("WorkBuddy Cron", home / ".workbuddy" / "cron"),
+        ("WorkBuddy Automations", home / ".workbuddy" / "automations"),
+        ("WorkBuddy Tasks", home / ".workbuddy" / "tasks"),
+        ("Antigravity Automations", home / ".gemini" / "antigravity" / "automations"),
+        ("Eden Cron", home / ".eden" / "cron"),
+        ("Eden Automations", home / ".eden" / "automations"),
+        ("DeepSeek Cron", home / ".deepseek" / "cron"),
+        ("DeepSeek Automations", home / ".deepseek" / "automations"),
+        ("DeepSeek Tasks", home / ".deepseek" / "tasks"),
+        ("MiniMax Cron", home / ".minimax" / "cron"),
+        ("MiniMax Automations", home / ".minimax" / "automations"),
+        ("MiniMax Tasks", home / ".minimax" / "tasks"),
+        ("MiniMax v2 Cron", home / ".minimax" / "v2" / "cron"),
+        ("Qwen Cron", home / ".qwen" / "cron"),
+        ("Qwen Automations", home / ".qwen" / "automations"),
+        ("Qwen Tasks", home / ".qwen" / "tasks"),
+        ("Kimi Cron", home / ".kimi" / "cron"),
+        ("Kimi Automations", home / ".kimi" / "automations"),
+        ("Cursor Automations", home / ".cursor" / "automations"),
+        ("Trae Automations", home / ".trae" / "automations"),
+    ]
+    # Dynamically include per-account Douchat (豆包工作) and Qwen tmp scheduled task dirs
+    douchat_accts = home / "Library" / "Application Support" / "douchat" / "accounts"
+    if douchat_accts.is_dir():
+        for acct in sorted(douchat_accts.iterdir()):
+            if acct.is_dir():
+                for sub in ("cron", "automations", "tasks", "schedules"):
+                    dir_specs.append(("豆包工作", acct / sub))
+    allowed_exts = {".json", ".yaml", ".yml", ".toml", ".md"}
+    skip_names = {".DS_Store", ".tick.lock"}
+    for label, d in dir_specs:
+        if not d.is_dir():
+            continue
+        try:
+            for p in sorted(d.iterdir()):
+                if not p.is_file() or p.name in skip_names or p.name.startswith("."):
+                    continue
+                if p.suffix.lower() in allowed_exts and p.stat().st_size > 0:
+                    candidates.append((label, p))
+        except Exception:
+            continue
+    single_specs = [
+        ("Eden Schedules", home / ".eden" / "schedules.json"),
+    ]
+    # Qwen per-workspace scheduled_tasks.json under ~/.qwen/tmp/*/
+    qwen_tmp = home / ".qwen" / "tmp"
+    if qwen_tmp.is_dir():
+        for p in sorted(qwen_tmp.glob("*/scheduled_tasks.json")):
+            single_specs.append(("Qwen Scheduled", p))
+    for label, p in single_specs:
+        if p.is_file() and p.stat().st_size > 0:
+            candidates.append((label, p))
+    return candidates
+
+
+def _read_user_crontab_lines() -> list[str]:
+    """Read non-comment user crontab lines (read-only, best-effort)."""
+    try:
+        proc = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=3)
+        if proc.returncode != 0:
+            return []
+        lines: list[str] = []
+        for raw in proc.stdout.splitlines():
+            s = raw.strip()
+            if not s or s.startswith("#") or "=" in s.split()[0]:
+                continue
+            lines.append(s)
+        return lines
+    except Exception:
+        return []
+
+
+def discover_automation_sources() -> dict[str, Any]:
+    files = _iter_automation_files()
+    cron_lines = _read_user_crontab_lines()
+    total = len(files) + len(cron_lines)
+    latest = ""
+    if files:
+        try:
+            newest = max(files, key=lambda item: item[1].stat().st_mtime)[1]
+            latest = file_mtime_iso(newest)
+        except Exception:
+            latest = ""
+    return {
+        "name": "本地 AI 定时任务",
+        "available": total > 0,
+        "memory_files": [],
+        "chat_count": total,
+        "unit_label": "条任务",
+        "latest_date": latest,
+        "automation_files": [(lbl, str(p)) for lbl, p in files],
+        "crontab_lines": cron_lines,
+    }
+
+
+def extract_automations_context(
+    info: dict[str, Any],
+    skip_ids: set[str] | None = None,
+) -> tuple[str, int, list[str]]:
+    """Extract sanitized summaries of local AI scheduled tasks and user crontab entries."""
+    files = [(lbl, Path(p)) for lbl, p in (info.get("automation_files") or []) if Path(p).is_file()]
+    cron_lines = list(info.get("crontab_lines") or [])
+    if not files and not cron_lines:
+        return "", 0, []
+
+    entries: list[str] = []
+    for label, p in files:
+        try:
+            raw = p.read_text(encoding="utf-8", errors="ignore").strip()
+        except Exception:
+            continue
+        if not raw:
+            continue
+        if p.suffix.lower() == ".json":
+            try:
+                data = json.loads(raw)
+                items = data if isinstance(data, list) else (data.get("jobs") or data.get("tasks") or [data] if isinstance(data, dict) else [])
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    name = str(item.get("name") or item.get("id") or item.get("title") or p.stem).strip()
+                    sched = str(item.get("schedule") or item.get("cron") or item.get("cron_expression") or item.get("interval") or "").strip()
+                    prompt = str(item.get("prompt") or item.get("instruction") or item.get("command") or item.get("description") or "").strip()
+                    if not (name or prompt):
+                        continue
+                    sched_part = f" | 周期: `{sched}`" if sched else ""
+                    prompt_clean = redact_all(re.sub(r"\s+", " ", prompt))[:240]
+                    entries.append(f"- **[{label}] {redact_all(name)}**{sched_part} — {prompt_clean or '(详见原配置)'} (`{p}`)")
+            except Exception:
+                preview = redact_all(re.sub(r"\s+", " ", raw))[:200]
+                entries.append(f"- **[{label}] {p.name}** — {preview} (`{p}`)")
+        else:
+            preview = redact_all(re.sub(r"\s+", " ", raw))[:240]
+            entries.append(f"- **[{label}] {p.name}** — {preview} (`{p}`)")
+
+    for line in cron_lines:
+        entries.append(f"- **[crontab]** `{redact_all(line)[:240]}`")
+
+    if not entries:
+        return "", 0, []
+
+    body = "\n".join(
+        [
+            "# 本地 AI 定时任务与自动化规则清单（只读脱敏提取）",
+            f"> 提取时间: {now_iso()} | 共 {len(entries)} 条 | 建议将有长期复用价值的任务规则与提示词沉淀至 `03-knowledge/`，绑在具体项目的归入 `02-projects/`；运行日志与锁文件不入树。",
+            "",
+            *entries,
+            "",
+        ]
+    )
+    fp = hashlib.sha1(body.encode("utf-8")).hexdigest()[:16]
+    if skip_ids and fp in skip_ids:
+        return "", 0, []
+    return body, len(entries), [fp]
+
+
 def scan_all_local_sources(_root: Path | None = None) -> dict[str, dict[str, Any]]:
-    """Discover all 12 built-in local sources (11 local AI clients + Chrome)."""
+    """Discover all built-in local sources (local AI clients, Chrome, and local automations)."""
     return {
         "claude": discover_claude_sources(),
         "codex": discover_codex_sources(),
@@ -954,10 +1629,13 @@ def scan_all_local_sources(_root: Path | None = None) -> dict[str, dict[str, Any
         "workbuddy": discover_workbuddy_sources(),
         "douchat": discover_douchat_sources(),
         "hermes": discover_hermes_sources(),
+        "minimax": discover_minimax_sources(),
         "openclaw": discover_openclaw_sources(),
         "eden": discover_eden_sources(),
         "deepseek": discover_deepseek_sources(),
+        "xiaowei": discover_xiaowei_sources(),
         "chrome": discover_chrome_sources(),
+        "automations": discover_automation_sources(),
     }
 
 
@@ -1425,6 +2103,63 @@ def extract_douchat_chats(
     return "\n".join(lines), used, processed_ids
 
 
+def extract_xiaowei_chats(
+    db_path_str: str,
+    days: int,
+    max_sessions: int,
+    max_chars: int = 35000,
+    skip_ids: set[str] | None = None,
+) -> tuple[str, int, list[str]]:
+    if not db_path_str or not Path(db_path_str).is_file():
+        return "", 0, []
+    skip = skip_ids or set()
+    lines: list[str] = [
+        "# 微信小微 (WeChat AI) 本地历史对话精华（人类发言与意图流）",
+        f"> 生成时间: {now_iso()} | 范围: 最近 {days} 天，最多 {max_sessions} 场对话 | 只读安全解密提取。",
+        "> **按需下钻双边上下文**：若某场人类发言有价值但缺 AI 回复看不清来龙去脉，用标题中的 `ref` 执行 `tree chat read \"<ref>\" --turns 30` 调阅人+小微完整对话。",
+        "",
+    ]
+    cutoff_sec = (datetime.datetime.now().timestamp() - days * 86400) if days > 0 else 0.0
+    sessions = _load_xiaowei_sessions(db_path_str)
+    total_chars = 0
+    used = 0
+    processed_ids: list[str] = []
+
+    for sess in sessions:
+        if used >= max_sessions:
+            break
+        sid = sess["id"]
+        ts_sec = float(sess["mtime"] or 0)
+        fp = short_hash(f"xiaowei:{sid}:{int(ts_sec)}")
+        if fp in skip or sid in skip:
+            continue
+        if cutoff_sec and ts_sec > 946684800 and ts_sec < cutoff_sec:
+            continue
+        user_msgs = [
+            clean_chat_text(t, max_len=450)
+            for r, t in sess["turns"]
+            if r == "User"
+        ]
+        user_msgs = [m for m in user_msgs if m and len(m) >= 2]
+        if not user_msgs:
+            continue
+        date_str = _safe_fromtimestamp(ts_sec, "%Y-%m-%d", fallback="recent")
+        ref = _format_chat_ref("xiaowei", sid)
+        block_lines = [f"## [{date_str}] {sess['title']} (`ref: {ref}` · {len(user_msgs)} 轮人类输入)"]
+        for m in user_msgs[:15]:
+            block_lines.append(f"- {m.replace(chr(10), ' / ')}")
+        block_lines.append("")
+        block = "\n".join(block_lines)
+        if total_chars + len(block) > max_chars:
+            break
+        lines.append(block)
+        total_chars += len(block)
+        used += 1
+        processed_ids.append(fp)
+
+    return "\n".join(lines), used, processed_ids
+
+
 def extract_eden_chats(
     db_path_str: str,
     days: int,
@@ -1590,6 +2325,92 @@ def extract_hermes_chats(
     return "\n".join(lines), used, processed_ids
 
 
+def extract_minimax_chats(
+    db_path_str: str,
+    days: int,
+    max_sessions: int,
+    max_chars: int = 38000,
+    skip_ids: set[str] | None = None,
+) -> tuple[str, int, list[str]]:
+    if not db_path_str or not Path(db_path_str).is_file():
+        return "", 0, []
+    skip = skip_ids or set()
+    lines: list[str] = [
+        "# MiniMax Code 本地历史对话精华（人类发言与意图流）",
+        f"> 生成时间: {now_iso()} | 范围: 最近 {days} 天，最多 {max_sessions} 场会话 | 只读安全提取。",
+        "> **按需下钻双边上下文**：若某场人类发言有价值但缺 AI 回复看不清来龙去脉，用标题中的 `ref` 执行 `tree chat read \"<ref>\" --turns 30` 调阅人+AI完整对话。",
+        "",
+    ]
+    cutoff_sec = (datetime.datetime.now().timestamp() - days * 86400) if days > 0 else 0.0
+    sessions_out: list[tuple[float, str, str, str, list[str]]] = []
+
+    try:
+        conn = _connect_sqlite_ro(db_path_str)
+        try:
+            norm_ts_expr = (
+                "CASE WHEN COALESCE(s.updated_at_ms, s.created_at_ms, 0) > 1000000000000 "
+                "THEN COALESCE(s.updated_at_ms, s.created_at_ms, 0) / 1000.0 "
+                "ELSE COALESCE(s.updated_at_ms, s.created_at_ms, 0) END"
+            )
+            q = (
+                f"SELECT s.session_id, COALESCE(NULLIF(TRIM(s.title), ''), s.session_id), ({norm_ts_expr}) AS ts "
+                "FROM local_runtime_sessions s "
+                "WHERE EXISTS (SELECT 1 FROM local_runtime_message_rows m WHERE m.session_id = s.session_id AND m.role = 'user') "
+                + (f"AND ({norm_ts_expr}) >= ? " if cutoff_sec else "")
+                + "ORDER BY ts DESC LIMIT ?"
+            )
+            params = (cutoff_sec, max(max_sessions * 2, 40)) if cutoff_sec else (max(max_sessions * 2, 40),)
+            rows = conn.execute(q, params).fetchall()
+            for sid, title, ts in rows:
+                if str(sid) in skip:
+                    continue
+                sec = _ts_to_seconds(ts)
+                if cutoff_sec and sec > 946684800 and sec < cutoff_sec:
+                    continue
+                mrows = conn.execute(
+                    "SELECT data_json FROM local_runtime_message_rows WHERE session_id = ? AND role = 'user' ORDER BY id ASC LIMIT 120",
+                    (sid,),
+                ).fetchall()
+                user_msgs: list[str] = []
+                for (data_json,) in mrows:
+                    txt = clean_chat_text(_extract_minimax_msg_text(data_json), max_len=450)
+                    if txt and len(txt) >= 2:
+                        user_msgs.append(txt)
+                if user_msgs:
+                    date_str = _safe_fromtimestamp(sec, "%Y-%m-%d", fallback="recent")
+                    sessions_out.append((sec, date_str, str(sid), redact_all(str(title or sid))[:75], user_msgs))
+        finally:
+            conn.close()
+    except Exception as e:
+        lines.append(f"> *(读取 MiniMax Code 数据库时跳过: {e})*")
+        return "\n".join(lines), 0, []
+
+    sessions_out.sort(key=lambda x: x[0], reverse=True)
+    total_chars = 0
+    used = 0
+    processed_ids: list[str] = []
+    for _sec, date_str, sid, title, user_msgs in sessions_out:
+        if used >= max_sessions:
+            break
+        fp = short_hash(f"minimax:{sid}:{date_str}:{len(user_msgs)}")
+        if fp in skip or str(sid) in skip:
+            continue
+        selected = user_msgs[:6] + ["…[中间轮次省略]…"] + user_msgs[-8:] if len(user_msgs) > 15 else user_msgs
+        ref = _format_chat_ref("minimax", str(sid))
+        block_lines = [f"## [{date_str}] {title} (`ref: {ref}` · {len(user_msgs)} 轮人类输入)"]
+        for m in selected:
+            block_lines.append(f"- {m.replace(chr(10), ' / ')}")
+        block_lines.append("")
+        block = "\n".join(block_lines)
+        if total_chars + len(block) > max_chars:
+            break
+        lines.append(block)
+        total_chars += len(block)
+        used += 1
+        processed_ids.append(fp)
+    return "\n".join(lines), used, processed_ids
+
+
 def extract_jsonl_source_chats(
     source_id: str,
     source_name: str,
@@ -1637,9 +2458,19 @@ def extract_jsonl_source_chats(
         ref = _format_chat_ref(source_id, raw_id)
 
         block_lines = [f"## [{date_str}] {label} (`ref: {ref}` · {len(user_msgs)} 轮人类输入)"]
+        max_session_chars = 2600
+        sess_chars = len(block_lines[0])
         for idx, m in enumerate(selected_msgs, 1):
             single = m.replace("\n", " / ")
-            block_lines.append(f"- {single}")
+            line_text = f"- {single}"
+            if sess_chars + len(line_text) + 1 > max_session_chars:
+                remain = max(0, max_session_chars - sess_chars - 24)
+                if remain >= 60:
+                    block_lines.append(line_text[:remain].rstrip() + "…")
+                block_lines.append(f"- …[本场单边摘录已限额，完整双边对话请执行 `tree chat read \"{ref}\" --turns 30`]")
+                break
+            block_lines.append(line_text)
+            sess_chars += len(line_text) + 1
         block_lines.append("")
         block = "\n".join(block_lines)
         if total_chars + len(block) > max_chars:
@@ -2116,12 +2947,16 @@ def write_staging_manifest(root: Path, files_meta: list[dict[str, Any]]) -> Path
             "",
             "## 二、本次破土蒸馏流程",
             "1. **先读唯一内容契约**：写入前必先执行 `tree rules`（即根目录 `README.md`），所有分类归属、来源分级（`--origin`/`--source`）与写作红线以此为准。",
-            "2. **轻扫描 → 按需下钻，不要盲目全吞**：",
-            "   - **本地记忆**：已全量索引在 `memories-index.md`。先挑出全局画像、活跃项目与近期高价值记录，直接读原文件或用 `tree seed read \"<文件路径>\"`（自动脱敏）。",
-            "   - **历史对话**：`chats-*.md` 默认只抽人类发言流用于初筛；遇到缺 AI 回复看不清上下文的场次，按标题里的 `` `ref: <source>:<id前缀>` `` 执行 `tree chat read \"<source>:<id前缀>\" --turns 30` 拉取双边对话。",
+            "2. **多源横扫 + 必须下钻双边上下文（严禁只看单边碎句交差）**：",
+            "   - **本地记忆**：已全量索引在 `memories-index.md`。挑出全局画像、活跃项目、工作规矩与生活偏好，用 `tree seed read \"<文件路径>\"`（自动脱敏）读全文。",
+            "   - **历史对话**：`chats-*.md` 默认只抽人类发言流用于初筛；写核心 `02` 认知页或 `03` 项目页前，**务必至少挑选 2~4 场高价值对话**，按标题里的 `` `ref: <source>:<id前缀>` `` 执行 `tree chat read \"<source>:<id前缀>\" --turns 30` 拉取双边对话（或读 `--location` 目录文档）还原完整来龙去脉。",
             "   - **当前工具独有的个人数据源**：若当前宿主连着其他 AI 看不到的外部数据（电商、外卖买菜、运动健康、笔记、播客等），一并调用提炼稳定的习惯、入口线索和后续别的 AI 也用得上的日常记录。",
-            "3. **宁少勿空，拒绝填空式拼凑**：破土不是把 `01~04` 填满的填空题——宁可首批只落盘 5~8 篇有来龙去脉、经得起细读的扎实页面，也不要凑十几篇干瘪提纲。写核心 `02` 认知页或 `03` 项目页前，若 `chats-*.md` 只有单边片段，必须先用 `tree chat read` 或 `--location` 目录文档还原完整上下文；多个不相关项目的一闪念严禁硬拼成一篇《xxx方法论》，素材不足的半成品原样放 `02/灵感与点子` 或留作待确认问题，绝不脑补。",
-            "4. **确认后落盘并清理**：呈报破土草案经用户拍板后逐页 `tree write`，完成后执行 `tree seed clear` 清空 `.tree/staging/` 临时文件。",
+            "3. **四维立体覆盖，严防「近因偏差」与「凑数交差」**：破土的目标是让新 AI 读完后真正认识这个人，而不是只写最近两天聊得最火的单个项目。请按素材真实密度逐项核对覆盖度（有扎实素材就写厚，没素材的留空或留作补漏问题，绝不脑补、绝不硬凑空壳页）：",
+            "   - `01-about-me/`：身份底色、协作偏好与表达红线（核心页 `always: true`）、按需触发的公司规范、重要关系与设备资产（**长期目标/梦想非破土必填项：可从跨多件事反复流露的底层追求中提炼并呈报用户确认，没依据则留空，严禁把近期具体项目包装充数**）；",
+            "   - `02-projects/`：近期真实在推的**多条主线与长期持续领域**（工作项目、副业、投资理财、学习或生活大事），按四段式完整脉络写厚，平时靠时间与热度自然浮沉；",
+            "   - `03-knowledge/`：经过验证的核心判断与方法论、AI 训练截止后的新知与私有实战、Prompt/Skill/SOP 模板、行业与读书专题（标 `origin: external/mixed`）、一闪念追加进 `ideas.md`；",
+            "   - `04-daily/`：按月归拢的每日轨迹流水（`YYYY-MM/YYYY-MM-DD.md`；不手写静态近期汇总页，近期焦点由引擎自动计算）。",
+            "4. **确认后落盘 + 熟人画像复述收尾**：呈报破土草案经用户拍板后逐页 `tree write`，执行 `tree seed clear` 清空 `.tree/staging/`；最后**不要只甩文件清单**，用熟人口径简短复述「我现在认识的你是谁、最近在推哪几条线、跟你协作最不能踩的坑是什么」，并顺手提 **2 个精准补漏问题**让用户当场校验。",
         ]
     )
     manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -2184,6 +3019,10 @@ def cmd_seed_scan(root: Path, _args: Any, log_audit: Callable[..., None]) -> Non
         src_list = ",".join(available_ids)
         print("\n🚀 下一步（经你确认授权后执行本地清洗提取，暂存 `.tree/staging/`）：")
         print(f"  tree seed extract --sources {src_list} --days 60")
+    else:
+        print("\n💡 当前本机未探测到内置本地 AI 历史记录（如果你主要使用网页版 AI，完全正常）：")
+        print("  1. 有导出包或笔记目录：运行 `tree seed import <路径> --label <来源名>` 直接导入清洗")
+        print("  2. 零材料冷启动：直接用 3 句大白话告诉 AI「你是谁、最近在推哪 1~3 件事、最讨厌 AI 怎么回你」即可破土")
 
 
 def cmd_seed_extract(root: Path, args: Any, log_audit: Callable[..., None]) -> None:
@@ -2346,6 +3185,19 @@ def cmd_seed_extract(root: Path, args: Any, log_audit: Callable[..., None]) -> N
                 files_meta.append({"rel_path": str(out_p.relative_to(root)), "desc": f"豆包工作 (Douchat) 对话精华（{cnt} 场）", "chars": len(md)})
                 proc_map["douchat"] = list(dict.fromkeys((proc_map.get("douchat") or []) + pids))[-500:]
 
+        if "xiaowei" in selected and discovered["xiaowei"].get("db_path"):
+            md, cnt, pids = extract_xiaowei_chats(
+                discovered["xiaowei"]["db_path"],
+                days=args.days,
+                max_sessions=args.max_sessions,
+                skip_ids=_skip_for("xiaowei"),
+            )
+            if cnt > 0:
+                out_p = sd / "chats-xiaowei.md"
+                out_p.write_text(md, encoding="utf-8")
+                files_meta.append({"rel_path": str(out_p.relative_to(root)), "desc": f"微信小微 (WeChat AI) 对话精华（{cnt} 场）", "chars": len(md)})
+                proc_map["xiaowei"] = list(dict.fromkeys((proc_map.get("xiaowei") or []) + pids))[-500:]
+
         if "hermes" in selected and discovered["hermes"].get("db_path"):
             md, cnt, pids = extract_hermes_chats(
                 discovered["hermes"]["db_path"],
@@ -2358,6 +3210,19 @@ def cmd_seed_extract(root: Path, args: Any, log_audit: Callable[..., None]) -> N
                 out_p.write_text(md, encoding="utf-8")
                 files_meta.append({"rel_path": str(out_p.relative_to(root)), "desc": f"Hermes Agent 对话精华（{cnt} 场）", "chars": len(md)})
                 proc_map["hermes"] = list(dict.fromkeys((proc_map.get("hermes") or []) + pids))[-500:]
+
+        if "minimax" in selected and discovered["minimax"].get("db_path"):
+            md, cnt, pids = extract_minimax_chats(
+                discovered["minimax"]["db_path"],
+                days=args.days,
+                max_sessions=args.max_sessions,
+                skip_ids=_skip_for("minimax"),
+            )
+            if cnt > 0:
+                out_p = sd / "chats-minimax.md"
+                out_p.write_text(md, encoding="utf-8")
+                files_meta.append({"rel_path": str(out_p.relative_to(root)), "desc": f"MiniMax Code 对话精华（{cnt} 场）", "chars": len(md)})
+                proc_map["minimax"] = list(dict.fromkeys((proc_map.get("minimax") or []) + pids))[-500:]
 
         if "eden" in selected and discovered["eden"].get("db_path"):
             md, cnt, pids = extract_eden_chats(
@@ -2399,6 +3264,17 @@ def cmd_seed_extract(root: Path, args: Any, log_audit: Callable[..., None]) -> N
                 out_p.write_text(md, encoding="utf-8")
                 files_meta.append({"rel_path": str(out_p.relative_to(root)), "desc": f"Google Chrome 书签与高频站点（{cnt} 条）", "chars": len(md)})
                 proc_map["chrome"] = list(dict.fromkeys((proc_map.get("chrome") or []) + pids))[-500:]
+
+        if "automations" in selected and discovered["automations"]["available"]:
+            md, cnt, pids = extract_automations_context(
+                discovered["automations"],
+                skip_ids=_skip_for("automations"),
+            )
+            if cnt > 0 and md:
+                out_p = sd / "automations.md"
+                out_p.write_text(md, encoding="utf-8")
+                files_meta.append({"rel_path": str(out_p.relative_to(root)), "desc": f"本地 AI 定时任务与自动化清单（{cnt} 条）", "chars": len(md)})
+                proc_map["automations"] = list(dict.fromkeys((proc_map.get("automations") or []) + pids))[-500:]
 
     # Include any previously imported files in manifest
     for existing in list_staging_files(root):
@@ -2770,6 +3646,35 @@ def _list_recent_chats(source_filter: str = "", query: str = "", limit: int = 20
         except Exception:
             pass
 
+    # 4b. WeChat Xiaowei (微信小微) SQLite
+    if "xiaowei" in wanted and discovered.get("xiaowei", {}).get("db_path"):
+        db_p = discovered["xiaowei"]["db_path"]
+        try:
+            for sess in _load_xiaowei_sessions(db_p)[:30]:
+                sid = sess["id"]
+                title = sess["title"]
+                mtime = float(sess["mtime"] or 0)
+                date_str = _safe_fromtimestamp(mtime, "%Y-%m-%d %H:%M", fallback="unknown")
+                if q:
+                    matched = q in title.lower() or q in sid.lower()
+                    if not matched:
+                        matched = any(q in t.lower() for _, t in sess["turns"])
+                    if not matched:
+                        continue
+                items.append(
+                    {
+                        "ref": _format_chat_ref("xiaowei", sid),
+                        "source": "xiaowei",
+                        "raw_id": sid,
+                        "path": db_p,
+                        "mtime": mtime,
+                        "date": date_str,
+                        "title": title,
+                    }
+                )
+        except Exception:
+            pass
+
     # 5. Eden SQLite
     if "eden" in wanted and discovered.get("eden", {}).get("db_path"):
         db_p = discovered["eden"]["db_path"]
@@ -2833,6 +3738,50 @@ def _list_recent_chats(source_filter: str = "", query: str = "", limit: int = 20
                     {
                         "ref": _format_chat_ref("hermes", str(sid)),
                         "source": "hermes",
+                        "raw_id": str(sid),
+                        "path": db_p,
+                        "mtime": sec,
+                        "date": date_str,
+                        "title": title,
+                    }
+                )
+        except Exception:
+            pass
+
+    # 7. MiniMax Code SQLite
+    if ({"minimax", "minimax-code", "mcode"} & wanted) and discovered.get("minimax", {}).get("db_path"):
+        db_p = discovered["minimax"]["db_path"]
+        try:
+            conn = _connect_sqlite_ro(db_p)
+            try:
+                norm_ts_expr = (
+                    "CASE WHEN COALESCE(s.updated_at_ms, s.created_at_ms, 0) > 1000000000000 "
+                    "THEN COALESCE(s.updated_at_ms, s.created_at_ms, 0) / 1000.0 "
+                    "ELSE COALESCE(s.updated_at_ms, s.created_at_ms, 0) END"
+                )
+                rows = conn.execute(
+                    f"SELECT s.session_id, COALESCE(NULLIF(TRIM(s.title), ''), s.session_id), ({norm_ts_expr}) AS ts, "
+                    "(SELECT COUNT(*) FROM local_runtime_message_rows m WHERE m.session_id = s.session_id AND m.role IN ('user', 'assistant')) AS mcnt "
+                    "FROM local_runtime_sessions s "
+                    "WHERE EXISTS (SELECT 1 FROM local_runtime_message_rows m WHERE m.session_id = s.session_id AND m.role = 'user') "
+                    "ORDER BY ts DESC LIMIT 80"
+                ).fetchall()
+            finally:
+                conn.close()
+            for sid, stitle, ts, mcnt in rows:
+                stitle_str = str(stitle or "")
+                low_title = stitle_str.strip().lower()
+                if low_title.startswith(("[eden runtime context]", "这是 ahub 的私有 ai 主动检查")):
+                    continue
+                sec = _ts_to_seconds(ts)
+                date_str = _safe_fromtimestamp(sec, "%Y-%m-%d %H:%M", fallback="unknown")
+                title = f"{redact_all(stitle_str)[:70]} ({mcnt} 条消息)"
+                if q and (q not in title.lower() and q not in str(sid).lower()):
+                    continue
+                items.append(
+                    {
+                        "ref": _format_chat_ref("minimax", str(sid)),
+                        "source": "minimax",
                         "raw_id": str(sid),
                         "path": db_p,
                         "mtime": sec,
@@ -3200,7 +4149,50 @@ def _read_session_turns(source: str, id_prefix: str, keep_code: bool = False) ->
                 turns.append((rlabel, cleaned))
         return f"Hermes `{redact_all(str(stitle))}` ({str(sid)[:16]})", turns
 
-    raise ValueError(f"不支持的会话来源: {source}（支持: claude, codex, antigravity, cursor, trae, workbuddy, douchat, hermes, eden, deepseek）")
+    if src in ("minimax", "minimax-code", "mcode"):
+        db_p = discovered.get("minimax", {}).get("db_path")
+        if not db_p:
+            raise FileNotFoundError("本机未找到 MiniMax Code runtime-state.sqlite")
+        escaped_prefix = id_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        conn = _connect_sqlite_ro(db_p)
+        try:
+            row = conn.execute(
+                "SELECT session_id, COALESCE(NULLIF(TRIM(title), ''), session_id) "
+                "FROM local_runtime_sessions WHERE session_id LIKE ? ESCAPE '\\' LIMIT 1",
+                (f"{escaped_prefix}%",),
+            ).fetchone()
+            if not row:
+                raise FileNotFoundError(f"未找到 MiniMax Code 会话: {id_prefix}")
+            sid, stitle = row
+            mrows = conn.execute(
+                "SELECT role, data_json FROM local_runtime_message_rows "
+                "WHERE session_id = ? AND role IN ('user', 'assistant') ORDER BY id ASC LIMIT 200",
+                (sid,),
+            ).fetchall()
+        finally:
+            conn.close()
+        for role, data_json in mrows:
+            rlabel = "User" if str(role).lower() == "user" else "MiniMax"
+            cleaned = _clean_handoff_text(_extract_minimax_msg_text(data_json), keep_code=keep_code)
+            if cleaned:
+                turns.append((rlabel, cleaned))
+        return f"MiniMax Code `{redact_all(str(stitle))}` ({str(sid)[:16]})", turns
+
+    if src == "xiaowei":
+        db_p = discovered.get("xiaowei", {}).get("db_path")
+        if not db_p:
+            raise FileNotFoundError("本机未找到微信小微数据库（需已初始化 ~/.wechat-cli 密钥）")
+        sessions = _load_xiaowei_sessions(db_p)
+        target_sess = next((s for s in sessions if s["id"].startswith(id_prefix)), None)
+        if not target_sess:
+            raise FileNotFoundError(f"未找到微信小微会话: {id_prefix}")
+        for role, content in target_sess["turns"]:
+            cleaned = _clean_handoff_text(str(content or ""), keep_code=keep_code)
+            if cleaned:
+                turns.append((role, cleaned))
+        return f"微信小微 `{target_sess['title']}` ({target_sess['id']})", turns
+
+    raise ValueError(f"不支持的会话来源: {source}（支持: claude, codex, antigravity, cursor, trae, workbuddy, douchat, hermes, minimax, eden, deepseek, xiaowei）")
 
 
 def cmd_chat_list(root: Path, args: Any, log_audit: Callable[..., None]) -> None:

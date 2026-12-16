@@ -670,11 +670,13 @@ def build_focus_bundle(
             matched_tokens: list[str] = []
             stem_low = node.stem.lower()
             rel_parts = Path(node.rel_path).parts
-            # Only boost dedicated project/topic subfolders (depth >= 4, e.g. `03/工作/<项目>/项目总览.md`)
-            # or Skill folders (`04/<skill>/SKILL.md`), never generic category dirs like `工作/` or `生活/`.
-            is_skill_folder = len(rel_parts) == 3 and node.stem.upper() == "SKILL"
-            folder_low = rel_parts[-2].lower() if (len(rel_parts) >= 4 or is_skill_folder) else ""
-            sub_rel_low = "/".join(rel_parts[2:]).lower() if len(rel_parts) >= 4 else ""
+            # Boost dedicated project/topic subfolders (e.g. `02-projects/tree/INDEX.md` or `03/工作/<项目>/项目总览.md`),
+            # excluding generic category dirs like `工作/`, `生活/`, `_completed/`.
+            generic_dirs = {"工作", "生活", "学习", "_completed", "archive", "daily"}
+            parent_dir_low = rel_parts[-2].lower() if len(rel_parts) >= 3 else ""
+            folder_low = parent_dir_low if (len(rel_parts) >= 3 and parent_dir_low not in generic_dirs) else ""
+            sub_parts = [p.lower() for p in rel_parts[1:-1] if p.lower() not in generic_dirs]
+            sub_rel_low = "/".join(sub_parts) if sub_parts else ""
             trig_low = node.trigger_hint.lower()
             sum_low = node.summary.lower()
             body_low = node.body.lower()
@@ -821,11 +823,11 @@ def build_focus_bundle(
         target_dir = signal.git_root or signal.cwd
         scene_names = [SCENE_TAXONOMY[s][0] for s in signal.detected_scenes]
         scene_str = f"（识别为 {' / '.join(scene_names)}）" if scene_names else ""
-        active_branch_label = sorted(active_set)[0] if active_set else "03-我正在做的事"
+        active_branch_label = sorted(active_set)[0] if active_set else "02-projects"
         untracked_hint = (
             f"当前工作目录 `{target_dir}`{scene_str} 尚未在 `{active_branch_label}/` 中绑定 `location`。"
             f"若本次对话产生该项目的长期定位或关键决策，可在达成共识后通过 "
-            f"`tree write \"{active_branch_label}/工作/<项目名>/项目总览.md\" --kind project --location \"{target_dir}\"` 纳入追踪。"
+            f"`tree write \"{active_branch_label}/<project>/INDEX.md\" --kind project --location \"{target_dir}\"` 纳入追踪。"
         )
 
     return FocusBundle(
@@ -941,6 +943,8 @@ def get_global_instruction_targets(home: Path | None = None) -> list[GlobalInstr
         GlobalInstructionTarget("WorkBuddy", h / ".workbuddy", h / ".workbuddy" / "MEMORY.md", "workbuddy"),
         GlobalInstructionTarget("WorkBuddy (USER.md)", h / ".workbuddy", h / ".workbuddy" / "USER.md", "workbuddy"),
         GlobalInstructionTarget("OpenClaw", h / ".openclaw", h / ".openclaw" / "AGENTS.md", "openclaw"),
+        GlobalInstructionTarget("MiniMax Code", h / ".minimax", h / ".minimax" / "AGENTS.md", "minimax-code"),
+        GlobalInstructionTarget("Eden", h / ".eden", h / ".eden" / "EDEN.md", "eden"),
     ]
 
     # Dynamic discovery for 豆包工作 (Douchat) account-scoped shared/MEMORY.md
@@ -1010,11 +1014,13 @@ def render_global_instruction_block(
             lines.extend(snippet)
             if len(body_lines) > max_lines_per_page:
                 lines.append(
-                    f"…[余 {len(body_lines) - max_lines_per_page} 行，完整内容见 `tree read \"{rel_path}\"`]"
+                    f"…[余 {len(body_lines) - max_lines_per_page} 行，完整内容见 `{env_prefix}{tree_cmd} read \"{rel_path}\"`]"
                 )
             lines.append("")
     else:
-        lines.append("> *(当前知识库尚未生成 `always: true` 常驻页，可在对话中执行 `tree context` 启动破土初始化)*")
+        lines.append(
+            f"> *(当前知识库尚未生成 `always: true` 常驻页，可在对话中执行 `{env_prefix}{tree_cmd} context` 启动破土初始化)*"
+        )
         lines.append("")
 
     lines.append(BLOCK_END_MARKER)

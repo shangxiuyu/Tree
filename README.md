@@ -51,7 +51,7 @@ git clone https://github.com/shangxiuyu/Tree.git "$HOME\Tree"; python "$HOME\Tre
 ```text
 请帮我安装并配置 Tree 个人上下文系统（https://github.com/shangxiuyu/Tree.git）：
 1. 将仓库克隆到 ~/Tree，依次执行 python3 ~/Tree/skills/tree/scripts/tree init 和 python3 ~/Tree/skills/tree/scripts/tree install-skill 完成纯 Skill 挂载；
-2. 执行 python3 ~/Tree/skills/tree/scripts/tree seed scan 只读扫描我本机已有的 AI 记忆与对话源，把扫描结果和初始化方案发我确认后再提炼入树。
+2. 执行 python3 ~/Tree/skills/tree/scripts/tree seed scan 只读扫描我本机已有的 AI 记忆与对话源，把扫描结果和推荐提取方案发我确认；若本机暂无历史记录，直接问我 3 个具体问题帮我破土。
 ```
 
 日常可直接打开桌面上的 **`~/Desktop/Tree`**（用 Finder / Obsidian / VS Code 浏览或手改 Markdown），所有变更由 Git 完整留痕（终端随时可跑 `python3 ~/Tree/skills/tree/scripts/tree lint` 体检、`log` 查历史）。
@@ -73,8 +73,8 @@ git clone https://github.com/shangxiuyu/Tree.git "$HOME\Tree"; python "$HOME\Tre
 ```text
     本机 12 源只读破土              本地个人知识树 (vault/)               全客户端 AI 按需共享与接力
  ┌────────────────────────┐       ┌──────────────────────────┐       ┌──────────────────────────────┐
- │ 11款本地 AI 历史与记忆 │ ────> │ 01-关于我    02-我的思考 │ <───> │ 第 0 秒：常驻底线静态注入    │
- │ Chrome 书签 / 导出包   │ seed  │ 03-在做的事  04-如何工作 │ rules │ 第 1 秒：工作区与话题对焦    │
+ │ 11款本地 AI 历史与记忆 │ ────> │ 01-about-me  02-projects │ <───> │ 第 0 秒：常驻底线静态注入    │
+ │ Chrome 书签 / 导出包   │ seed  │ 03-knowledge 04-daily    │ rules │ 第 1 秒：工作区与话题对焦    │
  └────────────────────────┘       └──────────────────────────┘ write │ 按需层：单页精读 & chat 接力 │
        自动脱敏 · 零污染                 Markdown + Git              └──────────────────────────────┘
 ```
@@ -129,6 +129,8 @@ Tree 不把全量历史记录硬塞进每次对话，而是通过**三层渐进�
 | | `tree move` / `delete` | 移动重命名（自动更新全库 `[[双链]]`）或安全删除过期页面 |
 | | `tree branch list\|add\|rename` | 查看或自由演化知识树一级主干目录 |
 | **体检与版本** | `tree lint` | 巡检断链、孤儿页、目录过深、缺出处、常驻超长与敏感密钥泄漏 |
+| | `tree distill [--dry-run]` | 每日全端聊天增量蒸馏（零 Token 活动门禁 + 调用本机无头 CLI） |
+| | `tree distill schedule` | 本地兜底定时蒸馏管理（`--enable --time 21:00` / `--status` / `--disable`） |
 | | `tree log` / `diff` / `revert` | 查看演进历史、对比变更差异或安全回滚任意一次提交 |
 | | `tree remote` / `sync` | 绑定私有 Git 远端仓库并双向同步（rebase 拉取 + 推送备份） |
 
@@ -148,10 +150,9 @@ Tree/
 ├── tests/                       # 标准库回归测试集（python3 -m unittest discover -s tests）
 └── vault/                       # 你的本地个人知识库实例（独立 Git 仓库，可放任意路径）
     ├── README.md                # 人机共读的唯一维护宪法（树主人可自由演化）
-    ├── 01-关于我/               # 默认主干：身份底色、长期目标、品味偏好、设备与外脑入口
-    ├── 02-我的思考/             # 默认主干：个人判断、灵感反思与同主题专题 Wiki
-    ├── 03-我正在做的事/         # 默认主干：工作、学习、生活推进中事项
-    ├── 04-我如何工作/           # 默认主干：做事原则、表达要求、流程标准与个人定制 Skill
-    ├── outputs/                 # 快变量衍生输出隔离区（如每日简报，默认 .gitignore）
+    ├── 01-about-me/             # 默认主干：身份底色、目标、协作红线、按需公司规范、人际与资产
+    ├── 02-projects/             # 默认主干：进行中项目、长期持续领域、代表作及历史案例（靠热度与 status 自然浮沉）
+    ├── 03-knowledge/            # 默认主干：跨事件复用的知识、AI 截止后新知、Prompt/Skill/SOP 与 ideas.md
+    ├── 04-daily/                # 默认主干：纯时间流记录（按月归拢的每日轨迹，近期焦点由引擎自动生成）
     └── .tree/                   # 运行配置、审计日志与脱敏暂存缓存
 ```

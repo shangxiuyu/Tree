@@ -30,16 +30,18 @@ if sys.version_info < (3, 9):
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
+import tree_distill  # noqa: E402
 import tree_focus  # noqa: E402
 import tree_seed  # noqa: E402
+import tree_signals  # noqa: E402
 
 DEFAULT_BRANCHES = [
-    "01-关于我",
-    "02-我的思考",
-    "03-我正在做的事",
-    "04-我如何工作",
+    "01-about-me",
+    "02-projects",
+    "03-knowledge",
+    "04-daily",
 ]
-DEFAULT_IDENTITY_BRANCHES = ["01-关于我"]
+DEFAULT_IDENTITY_BRANCHES = ["01-about-me"]
 DEFAULT_L0_EXCLUDED_BRANCHES: list[str] = []
 DEFAULT_L0_STALE_DAYS = 90
 DEFAULT_L0_RECENT_DAYS = 14
@@ -142,12 +144,29 @@ def get_branch_roles(root: Path, branches: list[str] | None = None) -> dict[str,
     # Backward-compatible inference when a role isn't explicitly configured
     if not roles["identity"]:
         roles["identity"] = set(get_identity_branches(root, all_branches))
-    if not roles["thinking"]:
-        roles["thinking"] = {b for b in all_branches if b.startswith("02-")}
     if not roles["active"]:
-        roles["active"] = {b for b in all_branches if b.startswith("03-")}
+        roles["active"] = {
+            b for b in all_branches
+            if b in {"02-projects", "03-我正在做的事"} or "project" in b.lower()
+        }
+        if not roles["active"]:
+            roles["active"] = {b for b in all_branches if b.startswith("03-")}
+    if not roles["thinking"]:
+        roles["thinking"] = {
+            b for b in all_branches
+            if b in {"03-knowledge", "02-我的思考"} or "knowledge" in b.lower()
+        }
+        if not roles["thinking"]:
+            roles["thinking"] = {b for b in all_branches if b.startswith("02-") and b not in roles["active"]}
     if not roles["norms"]:
-        roles["norms"] = {b for b in all_branches if b.startswith("04-")}
+        legacy_norms = {b for b in all_branches if b == "04-我如何工作"}
+        if legacy_norms:
+            roles["norms"] = legacy_norms
+        elif "01-about-me" in all_branches:
+            # In the English 4-layer layout, collaboration rules & norms live inside 01-about-me/
+            roles["norms"] = {"01-about-me"}
+        else:
+            roles["norms"] = {b for b in all_branches if b.startswith("04-") and "daily" not in b.lower()}
     return roles
 
 
@@ -156,7 +175,7 @@ def get_identity_branches(root: Path, branches: list[str]) -> list[str]:
     id_branches = cfg.get("identity_branches")
     if isinstance(id_branches, list) and id_branches:
         return [b.strip() for b in id_branches if isinstance(b, str) and b.strip()]
-    for candidate in ("01-关于我", "01-我是谁"):
+    for candidate in ("01-about-me", "01-关于我", "01-我是谁"):
         if candidate in branches:
             return [candidate]
     return branches[:1]
@@ -752,6 +771,7 @@ def _resolve_caller_agent(agent: str = "") -> str:
         (("HERMES_AGENT", "HERMES_SESSION"), "hermes"),
         (("WORKBUDDY_SESSION", "WORKBUDDY_AGENT"), "workbuddy"),
         (("OPENCLAW_SESSION", "OPENCLAW_AGENT"), "openclaw"),
+        (("MINIMAX_CODE_SESSION", "MINIMAX_DATA_DIR", "MCODE_SESSION"), "minimax-code"),
     )
     for keys, slug in env_rules:
         if any(os.environ.get(k) for k in keys):
@@ -878,7 +898,7 @@ def get_tree_root() -> Path:
     cwd = Path.cwd().resolve()
     home = Path.home().resolve()
     for candidate in (cwd, *cwd.parents):
-        if candidate == home and cwd != home:
+        if candidate == home:
             break
         if (candidate / ".tree" / "config.json").is_file():
             return candidate
@@ -1144,6 +1164,7 @@ def _get_host_skill_targets(home: Path, custom_target: str = "") -> list[tuple[s
         ("Trae", home / ".trae", home / ".trae" / "skills", False),
         ("WorkBuddy", home / ".workbuddy", home / ".workbuddy" / "skills", False),
         ("OpenClaw", home / ".openclaw", home / ".openclaw" / "skills", False),
+        ("MiniMax Code", home / ".minimax", home / ".minimax" / "skills", False),
     ]
     # Also mount ~/.gemini/skills when ~/.gemini exists and either ~/.gemini/config is absent
     # or ~/.gemini/skills already exists (e.g., Gemini CLI + Antigravity coexisting).
@@ -1205,18 +1226,22 @@ def cmd_init(root: Path, _args: argparse.Namespace) -> None:
             readme.write_text(template_readme.read_text(encoding="utf-8"), encoding="utf-8")
         else:
             readme.write_text(
-                "# Tree —— 个人上下文底座（Personal Context OS）\n\n"
+                "# Tree 维护宪法（Personal Context Bus）\n\n"
                 "> **显式契约**：所有 AI Agent 写入或维护 Tree 前必须先读取本文件。\n\n"
-                "- 默认四维主干：`01-关于我/`、`02-我的思考/`、`03-我正在做的事/`、`04-我如何工作/`。\n"
-                "- 原则：宽进严修，原地融合优先（`UPDATE > ADD`），只记模型不知道的个人差量；用 `origin`/`source` 区分本人与外部参考。\n"
-                "- 标有 `#note` 的用户手写原稿未经要求不擅改。\n",
+                "- 默认 4 层英文主干：`01-about-me/`、`02-projects/`、`03-knowledge/`、`04-daily/`。\n"
+                "- 原则：宽进严修，原地融合优先（`UPDATE > ADD`），按需生长不建空目录；用 `origin`/`source` 区分本人与外部参考。\n"
+                "- 标有 `#note` / `locked: true` 的人类原稿与代表作未经要求不擅改。\n",
                 encoding="utf-8",
             )
     template_daily = Path(__file__).resolve().parent.parent / "assets" / "DAILY_TEMPLATE.md"
     if template_daily.is_file():
-        roles = get_branch_roles(root, branches)
-        work_branch = next((b for b in branches if b in roles["norms"]), "04-我如何工作")
-        daily_doc = root / work_branch / "人生日历.md"
+        daily_branch = next((b for b in branches if b == "04-daily" or "daily" in b.lower()), None)
+        if daily_branch:
+            daily_doc = root / daily_branch / "life-calendar-template.md"
+        else:
+            roles = get_branch_roles(root, branches)
+            work_branch = next((b for b in branches if b in roles["norms"]), "04-daily")
+            daily_doc = root / work_branch / "人生日历.md"
         if not daily_doc.exists():
             daily_doc.parent.mkdir(parents=True, exist_ok=True)
             daily_doc.write_text(template_daily.read_text(encoding="utf-8"), encoding="utf-8")
@@ -1952,6 +1977,33 @@ def cmd_context(root: Path, args: argparse.Namespace) -> None:
             "  - *（已达 L0 预算上限，余 {remain} 篇可用 `tree seed status` 查看）*",
         )
 
+    # L1.5 Recent Episodic Memory: compact index of last 3 daily snapshots (`04-daily/` or legacy `outputs/daily/`)
+    daily_candidates: list[Path] = []
+    for d_root in (root / "04-daily", root / "outputs" / "daily"):
+        if d_root.is_dir():
+            for p in d_root.rglob("*.md"):
+                if re.match(r"^\d{4}-\d{2}-\d{2}\.md$", p.name):
+                    daily_candidates.append(p)
+    if daily_candidates:
+        daily_files = sorted(daily_candidates, key=lambda p: p.stem, reverse=True)[:3]
+        daily_lines: list[str] = []
+        for df in daily_files:
+            try:
+                d_meta, d_body = parse_frontmatter(df.read_text(encoding="utf-8", errors="ignore"))
+                d_title = str(d_meta.get("title") or "").strip().strip('"').strip("'")
+                d_summary = str(d_meta.get("summary") or "").strip().strip('"').strip("'")
+                if not d_summary:
+                    d_summary = extract_first_summary(df, meta=d_meta, body=d_body)
+                label = f"{d_title} — {d_summary}" if (d_title and d_summary and d_title != d_summary) else (d_summary or d_title)
+                if label:
+                    daily_lines.append(f"- `{_rel_posix(df, root)}` [{df.stem}] — {label[:120]}")
+            except Exception:
+                continue
+        if daily_lines:
+            out.append("")
+            out.append("## 🗓️ 近期经历切片（L1.5 日常轨迹 · 最近 3 天，按需 `tree read` 精读）")
+            out.extend(daily_lines)
+
     staged_files = tree_seed.list_staging_files(root)
     if staged_files:
         out.append("")
@@ -2128,7 +2180,7 @@ def _validate_write_rel_path(rel_clean: str) -> None:
         return
     parts = [p for p in rel_clean.split("/") if p]
     if len(parts) < 2:
-        raise ValueError(f"禁止在知识库根目录写入散落文件 `{rel_clean}`，请归类到一级主干目录（如 `02-我的思考/{rel_clean}`）")
+        raise ValueError(f"禁止在知识库根目录写入散落文件 `{rel_clean}`，请归类到一级主干目录（如 `03-knowledge/{rel_clean}`）")
     top = parts[0]
     write_blocked_top = (RESERVED_TOP_DIRS - {"seed"})
     if top.startswith(".") or top in write_blocked_top:
@@ -2734,9 +2786,9 @@ def _collect_tree_lint(root: Path) -> tuple[list[str], list[str]]:
             if len(rel_parts) > 4:
                 warnings.append(f"[路径过深] `{rel}` 深度达 {len(rel_parts)} 层（建议不超过 4 层）")
             if not is_skill_entry:
-                # Files inside a dedicated 3rd-level project/topic subfolder (e.g. 03-我正在做的事/工作/Eden/项目总览.md)
-                # are namespaced by their parent folder (`Eden/项目总览`) so clean short filenames don't collide.
-                stem_key = f"{rel_parts[-2]}/{f.stem}" if len(rel_parts) >= 4 else f.stem
+                # Files inside a dedicated project/topic subfolder (e.g. `02-projects/eden/INDEX.md` or `03-我正在做的事/工作/Eden/项目总览.md`)
+                # are namespaced by their parent folder (`eden/INDEX`) so clean short filenames don't collide.
+                stem_key = f"{rel_parts[-2]}/{f.stem}" if len(rel_parts) >= 3 else f.stem
                 stem_locations.setdefault(stem_key, []).append(rel)
             if fragment_re.search(f.name):
                 warnings.append(f"[碎片命名] `{rel}` 疑似临时碎片文件，建议原地融合到主专页")
@@ -3495,9 +3547,9 @@ def main() -> None:
 
     p_seed = sub.add_parser("seed", help="纯本地冷启动采集层：只读探测/提取本机 11 款 AI 记忆、历史对话、Chrome 与本地导出包")
     seed_sub = p_seed.add_subparsers(dest="seed_cmd")
-    seed_sub.add_parser("scan", help="只读扫描本机内置的 11 款 AI 客户端记忆/聊天与 Chrome")
+    seed_sub.add_parser("scan", help="只读扫描本机内置的 12 款 AI 客户端记忆/聊天与 Chrome")
     p_seed_ext = seed_sub.add_parser("extract", help="经授权后生成记忆全量索引，并清洗、脱敏对话/数据库线索至 .tree/staging/")
-    p_seed_ext.add_argument("--sources", default="", help="逗号分隔内置本机来源: claude,codex,antigravity,cursor,trae,workbuddy,douchat,hermes,openclaw,eden,deepseek,chrome（默认全部已就绪来源）")
+    p_seed_ext.add_argument("--sources", default="", help="逗号分隔内置本机来源: claude,codex,antigravity,cursor,trae,workbuddy,douchat,hermes,minimax,openclaw,eden,deepseek,xiaowei,chrome（默认全部已就绪来源）")
     p_seed_ext.add_argument("--days", type=int, default=60, help="仅提取最近 N 天的记录（默认 60 天，0 表示不限）")
     p_seed_ext.add_argument("--max-sessions", type=int, default=30, help="每个来源最多提取的活跃会话或条目数（默认 30）")
     p_seed_ext.add_argument("--memories-only", action="store_true", help="仅生成旧记忆与规则全量索引（及数据库记忆解包），不提取对话")
@@ -3523,6 +3575,27 @@ def main() -> None:
     p_chat_rd.add_argument("--turns", type=int, default=24, help="最多输出最近 N 轮消息（默认 24，0 表示全部）")
     p_chat_rd.add_argument("--raw-code", action="store_true", help="保留完整大段代码块不折叠")
 
+    p_sig = sub.add_parser("signals", help="统一逻辑日信号层：聚合跨客户端会话、活跃代码仓与 .tree/signals/ 外部收件箱")
+    p_sig.add_argument("--date", default="", help="目标逻辑日 YYYY-MM-DD（默认按 04:00 切日计算当前逻辑日）")
+    p_sig.add_argument("--cwd", default="", help="可选：附加当前工作目录用于自动发现 Git 仓库")
+    p_sig.add_argument("--format", choices=["md", "json"], default="md", help="输出格式（默认 md）")
+    p_sig.add_argument("--no-chats", action="store_true", help="跳过本地 AI 客户端会话采集")
+    p_sig.add_argument("--no-git", action="store_true", help="跳过项目代码仓 Git 提交采集")
+    p_sig.add_argument("--no-browser", action="store_true", help="跳过本地 Chrome 浏览器历史采集")
+    sig_sub = p_sig.add_subparsers(dest="signals_cmd")
+    p_sig_in = sig_sub.add_parser("ingest", help="向 .tree/signals/YYYY-MM-DD.jsonl 幂等写入外部宿主/插件信号")
+    p_sig_in.add_argument("--stdin", action="store_true", help="从 stdin 批量读取 JSON/JSONL 信号")
+    p_sig_in.add_argument("--date", default="", help="回退逻辑日 YYYY-MM-DD")
+    p_sig_in.add_argument("--timestamp", default="", help="单条信号 ISO 时间戳")
+    p_sig_in.add_argument("--source", default="external", help="信号来源名（如 calendar / keep / browser）")
+    p_sig_in.add_argument("--actor", choices=["user", "system"], default="user", help="活动主体：user（人类真实活动）| system（系统自动任务）")
+    p_sig_in.add_argument("--kind", choices=["chat", "git", "schedule", "life", "reading", "tree_meta", "other"], default="other", help="信号类型")
+    p_sig_in.add_argument("--title", default="", help="信号标题")
+    p_sig_in.add_argument("--summary", default="", help="信号摘要")
+    p_sig_in.add_argument("--ref", default="", help="来源唯一引用标识")
+    p_sig_in.add_argument("--id", default="", help="可选自定义幂等 ID")
+    p_sig_in.add_argument("--format", choices=["md", "json"], default="md", help="输出格式")
+
     p_list = sub.add_parser("list", help="浏览知识树目录结构")
     p_list.add_argument("subpath", nargs="?", default="", help="可选子目录路径")
 
@@ -3541,7 +3614,7 @@ def main() -> None:
     p_write.add_argument("--reason", default="", help="本次认知更新原因")
     p_write.add_argument("--agent", default="", help="调用方 Agent 标识")
     p_write.add_argument("--status", choices=["active", "paused", "archived", "superseded"], default="", help="页面生命周期状态")
-    p_write.add_argument("--kind", choices=["idea", "project"], default="", help="03 专页类型：idea（轻想法）或 project（长期投入项目/副业/自媒体）")
+    p_write.add_argument("--kind", choices=["idea", "project"], default="", help="专页类型：idea（轻想法）或 project（长期投入项目/持续主线）")
     p_write.add_argument("--location", default="", help="项目或资产关联的外部路径/仓库/链接（支持逗号分隔多路径，处于该目录时自动对焦）")
     p_write.add_argument("--when", default="", help="01~04 通用情境触发条件（如特征文件 `*.py, pyproject.toml`、场景词或触发关键词）")
     p_write.add_argument("--origin", choices=["self", "external", "mixed"], default="", help="内容来源级别：self（用户本人，默认）| external（外部参考）| mixed（本人判断+外部参考）")
@@ -3614,6 +3687,20 @@ def main() -> None:
     p_remote.add_argument("--name", default="origin", help="远端名称（默认 origin）")
     p_remote.add_argument("--remove", action="store_true", help="移除指定远端仓库")
 
+    p_distill = sub.add_parser("distill", help="每日全端聊天增量蒸馏（路线二本地兜底：零 Token 门禁 + 无头 CLI）")
+    p_distill.add_argument("--date", default="", help="指定逻辑日期 YYYY-MM-DD（默认今日，00:00-04:00 归前一日）")
+    p_distill.add_argument("--if-due", action="store_true", help="按设定时间与今日幂等锁轻量检查，未到点/已跑过/无活动则静默退出")
+    p_distill.add_argument("--force", action="store_true", help="忽略今日幂等锁与无活动门禁强制执行")
+    p_distill.add_argument("--dry-run", action="store_true", help="仅预检信号与执行器，不调用大模型")
+    p_distill.add_argument("--runner", default="", help="指定无头 CLI 执行器（claude / codex / gemini）")
+    distill_sub = p_distill.add_subparsers(dest="distill_cmd")
+    p_distill_sched = distill_sub.add_parser("schedule", help="管理本地兜底每日定时蒸馏（macOS launchd / Linux crontab）")
+    p_distill_sched.add_argument("--enable", action="store_true", help="开启本地兜底每日定时蒸馏")
+    p_distill_sched.add_argument("--disable", action="store_true", help="关闭本地兜底每日定时蒸馏")
+    p_distill_sched.add_argument("--status", action="store_true", help="查看当前定时蒸馏状态")
+    p_distill_sched.add_argument("--time", default="21:00", help="每日最早触发时间 HH:MM（默认 21:00，休眠醒来自动补跑）")
+    p_distill_sched.add_argument("--runner", default="auto", help="绑定无头 CLI 执行器（auto / claude / codex / gemini）")
+
     p_sync = sub.add_parser("sync", help="与云端 Git 仓库双向同步（拉取 rebase + 推送）")
     p_sync.add_argument("--remote", default="origin", help="远端名称（默认 origin）")
     p_sync.add_argument("--branch", default="", help="同步分支（默认当前分支）")
@@ -3658,6 +3745,8 @@ def main() -> None:
             tree_seed.cmd_chat_read(root, args, log_audit)
         else:
             p_chat.print_help()
+    elif args.cmd == "signals":
+        tree_signals.cmd_signals(root, args, log_audit)
     elif args.cmd == "list":
         cmd_list(root, args)
     elif args.cmd == "read":
@@ -3686,6 +3775,11 @@ def main() -> None:
         cmd_log(root, args)
     elif args.cmd == "remote":
         cmd_remote(root, args)
+    elif args.cmd == "distill":
+        if args.distill_cmd == "schedule":
+            tree_distill.cmd_distill_schedule(root, args, log_audit)
+        else:
+            tree_distill.cmd_distill(root, args, log_audit)
     elif args.cmd == "sync":
         if args.sync_cmd == "schedule":
             cmd_sync_schedule(root, args)

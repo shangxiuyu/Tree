@@ -183,7 +183,7 @@ class TestTreeCore(unittest.TestCase):
         self._config_git_identity()
         self._run_cli("rules")
         for i in range(40):
-            p = self.vault / "02-我的思考" / f"topic-{i:02d}.md"
+            p = self.vault / "03-knowledge" / f"topic-{i:02d}.md"
             p.write_text(f"---\nupdated: 2026-11-25\n---\n\n# Topic {i}\n> 适用时机：测试话题 {i}\n" + ("内容 " * 40), encoding="utf-8")
         res = self._run_cli("context")
         self.assertEqual(res.returncode, 0, msg=res.stderr)
@@ -248,14 +248,14 @@ class TestTreeCore(unittest.TestCase):
         readme_path = self.vault / "README.md"
         text = readme_path.read_text(encoding="utf-8")
         updated = text.replace(
-            "- *(暂无额外定制，可直接在此追加你的目录约定、写作格式要求或禁改目录清单)*",
-            "- 禁止自动修改 `01-关于我/价值观.md`",
+            "- *(暂无额外定制)*",
+            "- 禁止自动修改 `01-about-me/goals.md`",
         )
         readme_path.write_text(updated, encoding="utf-8")
         custom_res = self._run_cli("rules", "--agent", "cli-user")
         self.assertEqual(custom_res.returncode, 0)
         self.assertIn("我的个性化定制规则", custom_res.stdout)
-        self.assertIn("禁止自动修改 `01-关于我/价值观.md`", custom_res.stdout)
+        self.assertIn("禁止自动修改 `01-about-me/goals.md`", custom_res.stdout)
 
     def test_focus_folder_name_query_and_summary_underscore(self) -> None:
         self._config_git_identity()
@@ -328,10 +328,10 @@ class TestTreeCore(unittest.TestCase):
             env={**os.environ, **env_extra},
         )
         self.assertEqual(init_res.returncode, 0, msg=init_res.stderr)
-        # `init` places a single Markdown template `人生日历.md` in `04-我如何工作/` (no nested skill folder)
+        # `init` places a single Markdown template `life-calendar-template.md` in `04-daily/` (no nested skill folder)
         self.assertFalse((fake_home / ".claude" / "skills" / "tree-daily").exists())
-        self.assertFalse((custom_vault / "04-我如何工作" / "tree-daily").exists())
-        self.assertTrue((custom_vault / "04-我如何工作" / "人生日历.md").is_file())
+        self.assertFalse((custom_vault / "04-daily" / "tree-daily").exists())
+        self.assertTrue((custom_vault / "04-daily" / "life-calendar-template.md").is_file())
 
     def test_outputs_daily_tracked_by_tree_and_pure_markdown_template(self) -> None:
         self._config_git_identity()
@@ -392,7 +392,7 @@ class TestTreeCore(unittest.TestCase):
         fresh_vault = self.tmp_path / "fresh_init_vault"
         tree_cli.cmd_init(fresh_vault, type("Args", (), {})())
         self.assertFalse((fresh_vault / "seed").exists())
-        self.assertTrue((fresh_vault / "02-我的思考").is_dir())
+        self.assertTrue((fresh_vault / "03-knowledge").is_dir())
 
     def test_summary_provenance_no_always_and_df_resonance(self) -> None:
         self._config_git_identity()
@@ -790,11 +790,11 @@ class TestTreeCore(unittest.TestCase):
         _, cnt2, _ = tree_seed.extract_eden_chats(str(db_p), days=30, max_sessions=10, skip_ids=set(pids1))
         self.assertEqual(cnt2, 0)
 
-        # P0-4: Renaming `04-我如何工作` preserves role semantics and moves pages cleanly
-        (self.vault / "04-我如何工作" / "人生日历.md").write_text("---\nupdated: 2026-11-30\n---\n\n# 人生日历\n\n规范。\n", encoding="utf-8")
-        ren4 = self._run_cli("branch", "rename", "04-我如何工作", "04-工作方法")
+        # P0-4: Renaming `04-daily` preserves role semantics and moves pages cleanly
+        (self.vault / "04-daily" / "life-calendar-template.md").write_text("---\nupdated: 2026-11-30\n---\n\n# 人生日历\n\n规范。\n", encoding="utf-8")
+        ren4 = self._run_cli("branch", "rename", "04-daily", "04-journal")
         self.assertEqual(ren4.returncode, 0, msg=ren4.stderr)
-        self.assertTrue((self.vault / "04-工作方法" / "人生日历.md").is_file())
+        self.assertTrue((self.vault / "04-journal" / "life-calendar-template.md").is_file())
 
         # P0-5: Non-.md files protected on remove; ghost branch fails; empty branch rename commits cleanly
         att_dir = self.vault / "07-附件分支"
@@ -1178,6 +1178,155 @@ class TestTreeCore(unittest.TestCase):
         )
         self.assertEqual(ctx_res.returncode, 0, msg=ctx_res.stderr)
         self.assertIn(str((standalone_home / "Desktop" / "Tree").resolve()), ctx_res.stdout)
+
+    def test_onboarding_root_guard_empty_global_cmd_and_seed_cap(self) -> None:
+        # 1. Running from $HOME must NOT misidentify ~/.tree/config.json as the vault root
+        fake_home = self.tmp_path / "home_with_stray_dot_tree"
+        (fake_home / "Desktop").mkdir(parents=True, exist_ok=True)
+        (fake_home / ".tree").mkdir(parents=True, exist_ok=True)
+        (fake_home / ".tree" / "config.json").write_text('{"name": "stray"}\n', encoding="utf-8")
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(fake_home)}
+        init_res = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "skills" / "tree" / "scripts" / "tree"), "init"],
+            cwd=str(fake_home),
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(init_res.returncode, 0, msg=init_res.stderr)
+        expected_vault = (fake_home / "Desktop" / "Tree").resolve()
+        self.assertTrue((expected_vault / ".tree" / "config.json").is_file())
+        self.assertIn(str(expected_vault), init_res.stdout)
+
+        # 2. Empty-vault global managed block uses full executable python3 command, never bare `tree context`
+        block = tree_focus.render_global_instruction_block(expected_vault, [])
+        self.assertIn("python3", block)
+        self.assertNotIn("执行 `tree context`", block)
+        self.assertIn("context` 启动破土初始化", block)
+
+        # 3. Single oversized session is capped per session so earlier sessions stay visible in chats-*.md
+        s1 = self.tmp_path / "sess_long.jsonl"
+        s2 = self.tmp_path / "sess_older.jsonl"
+        s1.write_text("dummy", encoding="utf-8")
+        s2.write_text("dummy", encoding="utf-8")
+
+        def _fake_parser(p: Path) -> tuple[str, str, list[str]]:
+            if p.name == "sess_long.jsonl":
+                return "2026-12-02", "超长单场", ["甲" * 1200, "乙" * 1200, "丙" * 1200]
+            return "2026-11-20", "更早的另一条主线", ["我在推进另一个独立项目"]
+
+        md, cnt, _pids = tree_seed.extract_jsonl_source_chats(
+            "claude",
+            "Claude Code",
+            [str(s1), str(s2)],
+            _fake_parser,
+            days=60,
+            max_sessions=10,
+            max_chars=4000,
+        )
+        self.assertEqual(cnt, 2)
+        self.assertIn("本场单边摘录已限额", md)
+        self.assertIn("更早的另一条主线", md)
+
+        # 4. Staging manifest guides balanced 4-branch coverage and human-like closing summary
+        manifest = tree_seed.write_staging_manifest(
+            expected_vault,
+            [{"rel_path": ".tree/staging/chats-claude.md", "desc": "Claude Code", "chars": len(md)}],
+        )
+        m_text = manifest.read_text(encoding="utf-8")
+        self.assertIn("近因偏差", m_text)
+        self.assertIn("熟人口径", m_text)
+
+    def test_unified_signals_and_l15_daily_context(self) -> None:
+        self._run_cli("init")
+        self._run_cli("rules")
+
+        # 1. Ingest a system-only signal at 01:30 next calendar day -> logically belongs to 2026-12-05 (04:00 cutoff)
+        sys_event = json.dumps(
+            {
+                "id": "cron_1",
+                "timestamp": "2026-12-06T01:30:00+08:00",
+                "source": "calendar",
+                "actor": "system",
+                "kind": "schedule",
+                "title": "定时任务：每日情报",
+                "summary": "包含敏感词 sk-proj-AbCdEfGhIjKlMnOpQrStUvWx",
+            },
+            ensure_ascii=False,
+        )
+        r_in1 = self._run_cli("signals", "ingest", "--stdin", "--format", "json", stdin_data=sys_event + "\n")
+        self.assertEqual(r_in1.returncode, 0, msg=r_in1.stderr)
+        in1_data = json.loads(r_in1.stdout)
+        self.assertEqual(in1_data["added"], 1)
+        self.assertEqual(in1_data["dates"], ["2026-12-05"])
+
+        # Re-ingesting the exact same id is idempotent
+        r_in_dup = self._run_cli("signals", "ingest", "--stdin", "--format", "json", stdin_data=sys_event + "\n")
+        self.assertEqual(json.loads(r_in_dup.stdout)["added"], 0)
+
+        # System-only day must report has_user_activity == False (no empty-shell daily report)
+        r_sig_sys = self._run_cli("signals", "--date", "2026-12-05", "--no-chats", "--no-git", "--no-browser", "--format", "json")
+        self.assertEqual(r_sig_sys.returncode, 0, msg=r_sig_sys.stderr)
+        pkt_sys = json.loads(r_sig_sys.stdout)
+        self.assertFalse(pkt_sys["has_user_activity"])
+        self.assertEqual(pkt_sys["system_signal_count"], 1)
+        self.assertNotIn("sk-proj-AbCdEfGhIjKlMnOpQrStUvWx", json.dumps(pkt_sys, ensure_ascii=False))
+
+        # 2. Ingest a real user signal -> has_user_activity flips to True
+        user_event = json.dumps(
+            {
+                "id": "cal_user_1",
+                "timestamp": "2026-12-05T15:00:00+08:00",
+                "source": "calendar",
+                "actor": "user",
+                "kind": "schedule",
+                "title": "产品架构评审",
+                "summary": "拍板 Tree 统一信号层",
+            },
+            ensure_ascii=False,
+        )
+        r_in2 = self._run_cli("signals", "ingest", "--stdin", "--format", "json", stdin_data=user_event + "\n")
+        self.assertEqual(r_in2.returncode, 0, msg=r_in2.stderr)
+
+        r_sig_usr = self._run_cli("signals", "--date", "2026-12-05", "--no-chats", "--no-git", "--no-browser", "--format", "json")
+        pkt_usr = json.loads(r_sig_usr.stdout)
+        self.assertTrue(pkt_usr["has_user_activity"])
+        self.assertEqual(pkt_usr["user_signal_count"], 1)
+
+        # 3. Writing outputs/daily/YYYY-MM-DD.md is recalled in `tree context` as L1.5 episodic summary
+        daily_md = (
+            "---\n"
+            "date: 2026-12-05\n"
+            'title: "拍板统一信号层"\n'
+            'summary: "收口 Tree 统一信号协议，打通跨端一致体验。"\n'
+            "---\n\n"
+            "# 2026-12-05 · 拍板统一信号层\n\n正文。\n"
+        )
+        r_w = self._run_cli("write", "outputs/daily/2026-12-05.md", daily_md)
+        self.assertEqual(r_w.returncode, 0, msg=r_w.stderr)
+
+        r_ctx = self._run_cli("context")
+        self.assertEqual(r_ctx.returncode, 0, msg=r_ctx.stderr)
+        self.assertIn("L1.5 日常轨迹", r_ctx.stdout)
+        self.assertIn("拍板统一信号层", r_ctx.stdout)
+
+    def test_distill_guards_and_schedule_status(self) -> None:
+        # 1. No human activity on a far-future date -> zero-token skip with exit code 0
+        r_skip = self._run_cli("distill", "--date", "2099-01-01")
+        self.assertEqual(r_skip.returncode, 0, msg=r_skip.stderr)
+        self.assertIn("未检测到新的真实人类活动", r_skip.stdout)
+
+        # 2. Idempotency lock: when today is already marked in distill_state.json, --if-due exits silently
+        state_file = self.vault / ".tree" / "distill_state.json"
+        state_file.write_text('{"last_distilled_date": "2099-01-01"}\n', encoding="utf-8")
+        r_due = self._run_cli("distill", "--date", "2099-01-01", "--if-due")
+        self.assertEqual(r_due.returncode, 0, msg=r_due.stderr)
+        self.assertEqual(r_due.stdout.strip(), "")
+
+        # 3. `tree distill schedule --status` works cleanly
+        r_st = self._run_cli("distill", "schedule", "--status")
+        self.assertEqual(r_st.returncode, 0, msg=r_st.stderr)
+        self.assertIn("定时蒸馏", r_st.stdout)
 
 
 if __name__ == "__main__":
